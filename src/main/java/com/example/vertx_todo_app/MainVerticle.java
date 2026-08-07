@@ -6,12 +6,8 @@ import com.example.vertx_todo_app.router.TodoRouter;
 import com.example.vertx_todo_app.service.TodoService;
 import io.vertx.core.Future;
 import io.vertx.core.VerticleBase;
-import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.handler.BodyHandler;
-
-import java.util.LinkedHashMap;
-import java.util.Map;
 
 public class MainVerticle extends VerticleBase {
 
@@ -23,12 +19,11 @@ public class MainVerticle extends VerticleBase {
 
     Router mainRouter = Router.router(vertx);
     mainRouter.route().handler(BodyHandler.create());
-    mainRouter.mountSubRouter("/todos", TodoRouter.create(vertx, service));
+    mainRouter.put("/todos").subRouter(TodoRouter.create(vertx, service));
 
     return vertx.createHttpServer()
-      .requestHandler(mainRouter)``
+      .requestHandler(mainRouter)
       .listen(8888)
       .onSuccess(http -> System.out.print("Htttp server started on PORT: 8888"));
   }
 }
-`
