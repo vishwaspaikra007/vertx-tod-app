@@ -19,11 +19,12 @@ public class MainVerticle extends VerticleBase {
 
     Router mainRouter = Router.router(vertx);
     mainRouter.route().handler(BodyHandler.create());
-    mainRouter.put("/todos").subRouter(TodoRouter.create(vertx, service));
+    mainRouter.route("/todos*").subRouter(TodoRouter.create(vertx, service));
 
-    return vertx.createHttpServer()
-      .requestHandler(mainRouter)
-      .listen(8888)
-      .onSuccess(http -> System.out.print("Htttp server started on PORT: 8888"));
+    return vertx
+        .createHttpServer()
+        .requestHandler(mainRouter)
+        .listen(8888)
+        .onSuccess(http -> System.out.print("Htttp server started on PORT: 8888"));
   }
 }

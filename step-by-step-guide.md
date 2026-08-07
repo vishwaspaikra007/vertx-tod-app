@@ -1079,3 +1079,57 @@ From ~65 lines of mixed routing/logic/storage down to ~20 lines of pure composit
 ---
 
 Once you've moved these 5 pieces in (repository interface + impl, service, router, slimmed `MainVerticle`), re-run and re-`curl` everything from Step 5 to confirm behavior is identical, then let me know and we'll do **Phase 0's coding-style piece** (adding a formatter/linter plugin) or jump straight to Phase 2's UI hosting — your call.
+
+## Phase 0.7 — Add a formatter/linter (coding style)
+
+**Why now, last in Phase 0:** every class from 0.2–0.6 now exists on disk, so this is the last chance to lock in consistent style *before* the codebase grows across Phases 1+. This is also the step that would have caught the `"Done"` vs `"done"` casing slip from Step 5 automatically instead of by manual review — a formatter enforces the mechanical rules (naming, braces, indentation) so code review can focus on logic instead.
+
+Add the **Spotless** Maven plugin (simplest way to apply Google Java Format automatically — no separate style-guide file to maintain, unlike Checkstyle which needs its own ruleset XML):
+
+```xml
+<!-- pom.xml, inside <plugins> -->
+<plugin>
+  <groupId>com.diffplug.spotless</groupId>
+  <artifactId>spotless-maven-plugin</artifactId>
+  <version>2.43.0</version>
+  <configuration>
+    <java>
+      <googleJavaFormat/>
+    </java>
+  </configuration>
+  <executions>
+    <execution>
+      <goals>
+        <goal>check</goal>
+      </goals>
+      <phase>verify</phase>
+    </execution>
+  </executions>
+</plugin>
+```
+
+- `<goal>check</goal>` bound to the `verify` phase = every `./mvnw clean verify` (and `clean package`, since `verify` runs before it) now **fails the build** if any file isn't formatted — the Java equivalent of running `eslint` / `prettier --check` in CI.
+- There's also a `spotless:apply` goal (not bound to a phase) that **auto-fixes** formatting instead of just reporting it — like `prettier --write`.
+
+Run this yourself once the plugin is in `pom.xml`:
+
+```bash
+./mvnw spotless:check
+```
+
+This will almost certainly fail the first time — your existing files predate the formatter. Fix them automatically:
+
+```bash
+./mvnw spotless:apply
+```
+
+Then confirm it's clean and nothing broke:
+
+```bash
+./mvnw spotless:check
+./mvnw clean test
+```
+
+`git diff` afterward will show you exactly what the formatter changed (spacing, import order, brace placement) — worth skimming once so you know what "Google Java Format" style looks like going forward, since you'll be hand-writing code in that style from here on.
+
+Once `spotless:check` passes and tests still pass, Phase 0 is fully done — next up is either Phase 2's UI hosting (quick visible win) or Phase 1's async fundamentals, your call.

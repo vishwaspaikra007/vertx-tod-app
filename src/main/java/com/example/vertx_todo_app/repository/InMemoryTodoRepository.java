@@ -1,6 +1,6 @@
 package com.example.vertx_todo_app.repository;
-import io.vertx.core.json.JsonObject;
 
+import io.vertx.core.json.JsonObject;
 import java.util.*;
 
 public class InMemoryTodoRepository implements TodoRepository {
@@ -20,14 +20,14 @@ public class InMemoryTodoRepository implements TodoRepository {
   public JsonObject save(JsonObject todo) {
     String uuid = UUID.randomUUID().toString();
     JsonObject stored = todo.copy().put("id", uuid).put("done", false);
-    todos.put("id", stored);
+    todos.put(uuid, stored);
     return stored;
   }
 
   @Override
   public JsonObject update(String id, JsonObject updates) {
     JsonObject todo = todos.get(id);
-    if(todo == null) return null;
+    if (todo == null) return null;
     todo.mergeIn((updates));
     return todo;
   }

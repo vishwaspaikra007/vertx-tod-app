@@ -2,7 +2,6 @@ package com.example.vertx_todo_app.service;
 
 import com.example.vertx_todo_app.repository.TodoRepository;
 import io.vertx.core.json.JsonObject;
-
 import java.util.List;
 
 public class TodoService {
@@ -17,7 +16,7 @@ public class TodoService {
     return this.repository.findAll();
   }
 
-  public  JsonObject getTodo(String id) {
+  public JsonObject getTodo(String id) {
     return this.repository.findbyId(id);
   }
 
