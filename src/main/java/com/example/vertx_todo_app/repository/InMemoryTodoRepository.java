@@ -3,7 +3,7 @@ import io.vertx.core.json.JsonObject;
 
 import java.util.*;
 
-public class ImplementTodoRepository implements TodoRepository {
+public class InMemoryTodoRepository implements TodoRepository {
   private final Map<String, JsonObject> todos = new LinkedHashMap<>();
 
   @Override
