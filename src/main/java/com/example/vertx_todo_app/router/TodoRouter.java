@@ -4,7 +4,6 @@ import com.example.vertx_todo_app.model.Todo;
 import com.example.vertx_todo_app.service.TodoService;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 
@@ -23,18 +22,7 @@ public class TodoRouter {
         .get("/")
         .handler(
             ctx -> {
-              vertx.executeBlocking(() -> {
-                try {
-                  Thread.sleep(3000); // blocks the event loop for 3s — DO NOT do this in real code
-                } catch (InterruptedException e) {
-                  Thread.currentThread().interrupt();
-                }
-                return service.listTodos();
-              }, false)
-                .onSuccess(todos -> ctx.json(new JsonArray(todos)))
-                .onFailure(err -> ctx.response()
-                  .setStatusCode(400)
-                  .end(new JsonObject().put("error", err.getMessage()).encode()));
+              ctx.json(service.listTodos());
             });
 
     router
