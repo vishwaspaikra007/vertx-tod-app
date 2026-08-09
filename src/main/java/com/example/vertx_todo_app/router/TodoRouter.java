@@ -1,24 +1,64 @@
 package com.example.vertx_todo_app.router;
 
+import com.example.vertx_todo_app.model.Todo;
 import com.example.vertx_todo_app.service.TodoService;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 
 public class TodoRouter {
+  private static Future<Todo> validate(Todo todo) {
+    if(todo == null || todo.title() == null || todo.title().isBlank()) {
+      return Future.failedFuture(new IllegalArgumentException("title is required"));
+    }
+    return Future.succeededFuture(todo);
+  }
+
   public static Router create(Vertx vertx, TodoService service) {
     Router router = Router.router(vertx);
 
-    router.get("/").handler(ctx -> ctx.json(new JsonArray(service.listTodos()) {}));
+    router
+        .get("/")
+        .handler(
+            ctx -> {
+              vertx.executeBlocking(() -> {
+                try {
+                  Thread.sleep(3000); // blocks the event loop for 3s — DO NOT do this in real code
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+                return service.listTodos();
+              }, false)
+                .onSuccess(todos -> ctx.json(new JsonArray(todos)))
+                .onFailure(err -> ctx.response()
+                  .setStatusCode(400)
+                  .end(new JsonObject().put("error", err.getMessage()).encode()));
+            });
 
     router
         .post("/")
         .handler(
             ctx -> {
-              JsonObject body = ctx.body().asJsonObject();
-              JsonObject todo = service.createTodo(body);
-              ctx.response().setStatusCode(201).end(todo.encode());
+              Future<Todo> parsed;
+              try {
+                parsed = Future.succeededFuture(ctx.body().asPojo(Todo.class));
+              } catch (Exception err) {
+                parsed = Future.failedFuture(new IllegalArgumentException("invalid request body" + err.getMessage()));
+              }
+
+              parsed
+                .compose(TodoRouter::validate)
+                .compose(valid -> Future.succeededFuture(service.createTodo(valid)))
+                .onSuccess(
+                  todo -> {
+                    ctx.response().setStatusCode(201);
+                    ctx.json(todo);
+                  })
+                .onFailure(err -> ctx.response()
+                  .setStatusCode(400)
+                  .end(new JsonObject().put("error", err.getMessage()).encode()));
             });
 
     router
@@ -26,7 +66,7 @@ public class TodoRouter {
         .handler(
             ctx -> {
               String id = ctx.pathParam("id");
-              JsonObject todo = service.getTodo(id);
+              Todo todo = service.getTodo(id);
               if (todo == null) {
                 ctx.response().setStatusCode(404).end();
                 return;
@@ -38,7 +78,7 @@ public class TodoRouter {
         .put("/:id")
         .handler(
             ctx -> {
-              JsonObject updated =
+              Todo updated =
                   service.updateTodo(ctx.pathParam("id"), ctx.body().asJsonObject());
               if (updated == null) {
                 ctx.response().setStatusCode(404).end();

@@ -1,16 +1,18 @@
 package com.example.vertx_todo_app.repository;
 
+import com.example.vertx_todo_app.model.Todo;
 import io.vertx.core.json.JsonObject;
+
 import java.util.List;
 
 public interface TodoRepository {
-  List<JsonObject> findAll();
+  List<Todo> findAll();
 
-  JsonObject findbyId(String id);
+  Todo findById(String id);
 
-  JsonObject save(JsonObject todo);
+  Todo save(Todo todo);
 
-  JsonObject update(String id, JsonObject updates);
+  Todo update(String id, JsonObject updates);
 
   Boolean deleteById(String id);
 }

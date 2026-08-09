@@ -1133,3 +1133,640 @@ Then confirm it's clean and nothing broke:
 `git diff` afterward will show you exactly what the formatter changed (spacing, import order, brace placement) — worth skimming once so you know what "Google Java Format" style looks like going forward, since you'll be hand-writing code in that style from here on.
 
 Once `spotless:check` passes and tests still pass, Phase 0 is fully done — next up is either Phase 2's UI hosting (quick visible win) or Phase 1's async fundamentals, your call.
+
+## Phase 1.1 — See the event loop block, on purpose
+
+**Why first:** before learning the *fix* for blocking code, you need to feel the *problem* — otherwise `executeBlocking` looks like ceremony for no reason. Vert.x runs your `MainVerticle` (and therefore every route in `TodoRouter`) on a **single event-loop thread**. That one thread handles every request to your server, one at a time, by design — it's fast *because* it never blocks waiting on I/O. The rule: **never run slow/blocking code directly inside a handler**, because it freezes that thread for everyone, not just the current request.
+
+We deliberately break this rule in `GET /todos`:
+
+```java
+// router/TodoRouter.java — TEMPORARY, will be fixed in Phase 1.3
+router.get("/").handler(ctx -> {
+  try {
+    Thread.sleep(3000); // blocks the event loop for 3s — DO NOT do this in real code
+  } catch (InterruptedException e) {
+    Thread.currentThread().interrupt();
+  }
+  ctx.json(new JsonArray(service.listTodos()));
+});
+```
+
+**Task:** with the server running, fire several `GET /todos` requests **at the same time** (not one after another):
+
+```bash
+for i in 1 2 3 4 5; do
+  time curl -s -o /dev/null http://localhost:8888/todos &
+done
+wait
+```
+
+If the event loop were truly concurrent, all 5 would finish in ~3s (they all started together). What you'll actually see: they finish staggered roughly 3s apart — request 5 doesn't complete until ~15s in — because the single event-loop thread runs each `Thread.sleep(3000)` to completion before it's free to even *start* handling the next request. That staggered timing **is** the bug, made visible. Confirmed results from actually running this:
+
+```
+request 1 finished after 3.05s
+request 2 finished after 6.06s
+request 3 finished after 9.08s
+request 4 finished after 12.05s
+request 5 finished after 15.06s
+```
+
+Vert.x even flags this itself — check the server's console output for lines like:
+
+```
+WARNING: Thread vert.x-eventloop-thread-1 has been blocked for 2377 ms, time limit is 2000 ms
+```
+
+Same thread name every time — that's Vert.x's built-in `BlockedThreadChecker` confirming every request funnels through one thread.
+
+Leave the `Thread.sleep(3000)` in place for now — Phase 1.2 covers `Future.compose()`, and Phase 1.3 comes back to this exact line and fixes it with `vertx.executeBlocking(...)`, proving the same 5 requests then finish concurrently instead of queued.
+
+### Two unrelated bugs found and fixed while setting this up
+
+Running the demo surfaced two real, pre-existing bugs — worth knowing about since they'd have bitten you eventually regardless of Phase 1:
+
+1. **`MainVerticle.java` — subrouter mount pattern.** `mainRouter.route("/todos/*").subRouter(...)` (slash before the `*`) requires a *literal* trailing slash in the request path to match, so bare `GET /todos` (no trailing slash) 404'd — only `/todos/` worked. Fixed by mounting on `"/todos*"` (no slash before `*`) instead, which is the pattern the old deprecated `mountSubRouter(mountPoint, router)` used internally (`route(mountPoint + "*")`) — it correctly matches `/todos`, `/todos/`, and `/todos/:id` all at once.
+   - Side note: don't reach for `ctx.reroute(...)` to patch this kind of mismatch — re-dispatching a request internally replays it through `BodyHandler` a second time, and since the request's data/end events already fired once, the second pass waits forever for an "end" event that will never come. That's a real deadlock, not a hypothetical — it hung a live request during this fix.
+2. **`InMemoryTodoRepository.java` — `save()` stored every todo under the literal map key `"id"`** instead of the generated `uuid` (`todos.put("id", stored)` instead of `todos.put(uuid, stored)`). Every `POST /todos` silently overwrote the same single map entry, and `findbyId`/`update`/`deleteById` could never find anything by its real id, because nothing was ever stored under that key. Fixed to `todos.put(uuid, stored)`.
+
+## Phase 1.2 — `Future` composition (`.compose()`, `.onFailure()`, `.recover()`)
+
+**Why now:** `POST /todos` currently does everything inline — parse body, create, respond — with no way to reject a bad request cleanly. `Future.compose()` is Vert.x's version of a Promise chain (`.then()`), and this is the shape you'll reuse unchanged once `service.createTodo(...)` becomes a real async DB call in Phase 3 — only the *inside* of each step changes, not the chain itself.
+
+### 1. A validation step that returns a `Future`
+
+```java
+// TodoRouter.java — new private helper
+private static Future<JsonObject> validate(JsonObject body) {
+  if (body == null || body.getString("title") == null || body.getString("title").isBlank()) {
+    return Future.failedFuture(new IllegalArgumentException("title is required"));
+  }
+  return Future.succeededFuture(body);
+}
+```
+
+- `Future.succeededFuture(value)` / `Future.failedFuture(err)` — like `Promise.resolve(value)` / `Promise.reject(err)`.
+- This method is synchronous underneath but still returns a `Future` — deliberate, so it composes exactly like a real async call. Swapping in true async validation later (e.g. checking a DB for a duplicate title) requires no change to the caller.
+
+### 2. Rewire `POST /todos` to chain off it
+
+```java
+router.post("/").handler(ctx -> {
+  JsonObject body = ctx.body().asJsonObject();
+
+  validate(body)
+      .compose(valid -> Future.succeededFuture(service.createTodo(valid)))
+      .onSuccess(todo -> ctx.response().setStatusCode(201).end(todo.encode()))
+      .onFailure(err -> ctx.response()
+          .setStatusCode(400)
+          .end(new JsonObject().put("error", err.getMessage()).encode()));
+});
+```
+
+- `.compose(valid -> ...)` — the "then" step: only runs if `validate()` succeeded, and itself must return a `Future`. Here it wraps `service.createTodo(...)` (still synchronous) in `Future.succeededFuture(...)` just to fit the chain shape — in Phase 3 this becomes `repository.save(valid)` returning a genuinely async `Future<JsonObject>` from the Postgres client, and this line barely changes.
+- `.onSuccess(...)` — runs once, only if every step in the chain succeeded. Replaces the single `ctx.response()...end()` you had before.
+- `.onFailure(...)` — runs if **any** step failed — one place to turn a validation error into a `400`, instead of scattering `if` checks through the handler.
+
+### 3. Import needed
+
+```java
+import io.vertx.core.Future;
+```
+
+### Task — prove both paths
+
+With the server running:
+
+```bash
+# valid — should 201
+curl -i -X POST localhost:8888/todos -d '{"title":"Learn Future.compose"}'
+
+# invalid — should 400 with {"error":"title is required"}
+curl -i -X POST localhost:8888/todos -d '{}'
+```
+
+**Optional — see `.recover()` too** (the "catch that returns a fallback value" — like `.catch()` returning a default instead of rethrowing): temporarily insert `.recover(err -> Future.succeededFuture(new JsonObject().put("title", "Untitled")))` between `validate(body)` and `.compose(...)`, and the `{}` request will succeed with a default title instead of `400`ing. Remove it again afterward — silently defaulting bad input usually isn't what you want in a real API; this is just to see the method exists.
+
+Once both curl checks behave as described, Phase 1.3 comes back to the `Thread.sleep(3000)` left in `GET /todos` from Phase 1.1 and fixes it with `vertx.executeBlocking(...)`.
+
+Full CRUD (`POST` → `GET` list → `GET :id` → `PUT :id` → `DELETE :id` → `GET :id` returns 404) was re-verified end-to-end after both fixes, and `./mvnw clean test` still passes.
+
+## Phase 1.3 — Fix the block with `vertx.executeBlocking(...)`
+
+**Why now:** Phase 1.1 proved `Thread.sleep(3000)` directly in a handler freezes the one event-loop thread for everyone. `executeBlocking` is the escape hatch: it hands the blocking work to Vert.x's internal **worker thread pool** (separate from the event loop), then marshals the result back onto the event loop once it's done — so the event loop itself is never blocked.
+
+### The fix
+
+```java
+// TodoRouter.java — GET "/" handler, replacing the Phase 1.1 version
+router
+    .get("/")
+    .handler(
+        ctx -> {
+          vertx.executeBlocking(
+                  () -> {
+                    try {
+                      Thread.sleep(3000); // still blocking — but now off the event loop
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                    }
+                    return service.listTodos();
+                  },
+                  false) // unordered — let concurrent calls run in parallel on the worker pool
+              .onSuccess(todos -> ctx.json(new JsonArray(todos)))
+              .onFailure(err -> ctx.response().setStatusCode(500).end(err.getMessage()));
+        });
+```
+
+- `vertx.executeBlocking(Callable<T>, boolean ordered)` — the `Callable` runs on a worker thread, not the event loop. Returns a `Future<T>`, so it composes with `.onSuccess()`/`.onFailure()` exactly like Phase 1.2.
+- **The `ordered` flag is the subtle part**: `executeBlocking` calls from the *same verticle context* default to `ordered = true`, meaning Vert.x runs them one at a time on the worker pool — off the event loop, but still serialized relative to each other. To actually prove 5 concurrent requests run in parallel (not just "off the main thread but still queued"), pass `false` explicitly.
+- The event loop itself is free the entire time either way — that's the core win. `ordered=false` is only needed to make *this specific demo* visibly show parallel completion.
+
+### Task — re-run the exact same concurrency test from Phase 1.1
+
+```bash
+for i in 1 2 3 4 5; do
+  ( t0=$(date +%s.%N); curl -s -o /dev/null http://localhost:8888/todos; t1=$(date +%s.%N); echo "request $i finished after $(echo "$t1 - $t0" | bc)s" ) &
+done
+wait
+```
+
+Expected difference from Phase 1.1: all 5 should now finish around **~3s**, not staggered 3s/6s/9s/12s/15s. Also check the server console — the `BlockedThreadChecker` warnings from Phase 1.1 should be gone, since the sleep no longer happens on `vert.x-eventloop-thread-1`.
+
+## Phase 1.4 — Introduce the `Todo` record, use it for request parsing
+
+**Why now:** back in Phase 0.1 we deliberately skipped a `model` package — "you're still using `JsonObject` for todos... comes in Phase 1 when we introduce records." This is that step. A record gives you `todo.title()` instead of `body.getString("title")` — a typo in the field name is now a **compile error**, not a silent `null` at runtime.
+
+**Scope note:** this step converts *request parsing* only (`POST /todos`), not the whole repository/service layer — that's a bigger, separate refactor (records are immutable, so `update()`'s "merge partial fields" logic would need to change from in-place mutation to "build a new record", which deserves its own step later rather than folding into this one).
+
+### 1. The record itself
+
+```java
+// model/Todo.java
+package com.example.vertx_todo_app.model;
+
+public record Todo(String id, String title, boolean done) {}
+```
+
+A record auto-generates the constructor, accessors (`title()`, not `getTitle()`), `equals`/`hashCode`/`toString`, and is immutable — closest Java equivalent to a small frozen data class.
+
+### 2. Rewrite `validate()` to work on the typed record instead of raw JSON
+
+```java
+// TodoRouter.java — replaces the Phase 1.2 JsonObject-based validate()
+private static Future<Todo> validate(Todo todo) {
+  if (todo == null || todo.title() == null || todo.title().isBlank()) {
+    return Future.failedFuture(new IllegalArgumentException("title is required"));
+  }
+  return Future.succeededFuture(todo);
+}
+```
+
+Same logic as before, but `todo.title()` instead of `body.getString("title")` — no more guessing whether a key exists.
+
+### 3. Parse the request body directly into a `Todo`
+
+```java
+router.post("/").handler(ctx -> {
+  Todo requested = ctx.body().asPojo(Todo.class); // Jackson databind decodes JSON straight into the record
+
+  validate(requested)
+      .compose(valid -> Future.succeededFuture(service.createTodo(JsonObject.mapFrom(valid))))
+      .onSuccess(todo -> ctx.response().setStatusCode(201).end(todo.encode()))
+      .onFailure(err -> ctx.response()
+          .setStatusCode(400)
+          .end(new JsonObject().put("error", err.getMessage()).encode()));
+});
+```
+
+- `ctx.body().asPojo(Todo.class)` — Vert.x's Jackson-backed decoder, the same mechanism `asJsonObject()` uses under the hood, just targeting a typed class instead of the generic `JsonObject`.
+- `JsonObject.mapFrom(valid)` — the reverse direction: converts the typed record back into a `JsonObject` right before it crosses into `TodoService`, which is untouched and still speaks `JsonObject`. This is the realistic way you migrate a JsonObject-based app to typed models incrementally, one route at a time, instead of a big-bang rewrite.
+- If the client omits `title` entirely, Jackson leaves it `null` (and `done` defaults to `false`, since it's a primitive) — `validate()` still catches the missing-title case the same way as Phase 1.2.
+
+### 4. Import needed
+
+```java
+import com.example.vertx_todo_app.model.Todo;
+```
+
+### One thing to check before pasting this in
+
+`asPojo`/record deserialization needs `jackson-databind` on the classpath. Run this yourself:
+
+```bash
+./mvnw dependency:tree | grep -i jackson-databind
+```
+
+If nothing prints, add this to `pom.xml` (version is already pinned by the `vertx-stack-depchain` BOM, same as your other Vert.x deps — no version needed):
+
+```xml
+<dependency>
+  <groupId>com.fasterxml.jackson.core</groupId>
+  <artifactId>jackson-databind</artifactId>
+</dependency>
+```
+
+### Task
+
+```bash
+curl -i -X POST localhost:8888/todos -d '{"title":"Learn records"}'   # 201
+curl -i -X POST localhost:8888/todos -d '{}'                          # 400, title is required
+```
+
+### Addendum — two things found while testing Phase 1.4 for real
+
+1. **`jackson-databind` placement bug**: adding it to `<dependencyManagement>` instead of the plain `<dependencies>` block doesn't actually put it on the classpath — `dependencyManagement` only pins a version for use elsewhere. It needs to be a real `<dependency>` entry too.
+2. **`ctx.body().asPojo(Todo.class)` throws synchronously on an unrecognized field** (e.g. `{"titl":"typo"}` instead of `{"title":"typo"}`) — `UnrecognizedPropertyException`, thrown *before* the `.compose()` chain even starts, which Vert.x's default handling turns into an unhandled `500` with a leaked stack trace, not the clean `400` the rest of the chain gives for a missing title. Phase 1.5 below folds the decode call into a `try/catch` so this returns `400` like every other validation failure.
+
+## Phase 1.5 — Complete the record migration (repository → service → router)
+
+**Why now:** Phase 1.4 deliberately scoped itself to `POST /todos` only, leaving `GET`/`PUT`/`DELETE` and the whole repository/service layer on `JsonObject`. This phase finishes that migration end-to-end, so `Todo` is the one true model from the router down to storage — and fixes the decode-exception gap found while testing 1.4. `MainVerticle.java` needs **no changes** — it only constructs objects, never touches `JsonObject`/`Todo` directly.
+
+### 1. `model/Todo.java` — unchanged, already in place from 1.4
+
+```java
+package com.example.vertx_todo_app.model;
+
+public record Todo(String id, String title, boolean done) {}
+```
+
+### 2. `repository/TodoRepository.java` — full replace
+
+```java
+package com.example.vertx_todo_app.repository;
+
+import com.example.vertx_todo_app.model.Todo;
+import io.vertx.core.json.JsonObject;
+import java.util.List;
+
+public interface TodoRepository {
+  List<Todo> findAll();
+
+  Todo findById(String id);
+
+  Todo save(Todo todo);
+
+  Todo update(String id, JsonObject updates);
+
+  boolean deleteById(String id);
+}
+```
+
+Two deliberate decisions, worth knowing why:
+- **`findbyId` → `findById`** — fixing the casing typo now since every call site is being touched anyway.
+- **`update()` keeps `JsonObject updates`, not `Todo updates`.** Intentional, not an oversight: `Todo.done()` is a primitive `boolean`, so a `Todo`-typed patch has no way to represent "the client didn't send `done` at all" — it would silently default to `false` and **reset `done` on every title-only edit**. A raw JSON patch, checked key-by-key, doesn't have that problem. Full replace (create) fits records well; partial patch (update) still wants "was this key present or not," so it stays JSON — a real, common distinction in typed REST APIs, not a compromise.
+
+### 3. `repository/InMemoryTodoRepository.java` — full replace
+
+```java
+package com.example.vertx_todo_app.repository;
+
+import com.example.vertx_todo_app.model.Todo;
+import io.vertx.core.json.JsonObject;
+import java.util.*;
+
+public class InMemoryTodoRepository implements TodoRepository {
+  private final Map<String, Todo> todos = new LinkedHashMap<>();
+
+  @Override
+  public List<Todo> findAll() {
+    return new ArrayList<>(todos.values());
+  }
+
+  @Override
+  public Todo findById(String id) {
+    return todos.get(id);
+  }
+
+  @Override
+  public Todo save(Todo todo) {
+    String id = UUID.randomUUID().toString();
+    Todo stored = new Todo(id, todo.title(), false);
+    todos.put(id, stored);
+    return stored;
+  }
+
+  @Override
+  public Todo update(String id, JsonObject updates) {
+    Todo existing = todos.get(id);
+    if (existing == null) return null;
+    Todo merged =
+        new Todo(
+            existing.id(),
+            updates.getString("title", existing.title()),
+            updates.getBoolean("done", existing.done()));
+    todos.put(id, merged);
+    return merged;
+  }
+
+  @Override
+  public boolean deleteById(String id) {
+    return todos.remove(id) != null;
+  }
+}
+```
+
+`update()` can no longer mutate in place (`todo.mergeIn(updates)`, like the old `JsonObject` version did) — records are immutable, so you build a **new** `Todo` with the merged fields and re-`put` it into the map. `JsonObject.getString("title", existing.title())` / `getBoolean("done", existing.done())` — the second argument is the fallback used only when that key is absent from the patch, preserving the old partial-update behavior exactly.
+
+### 4. `service/TodoService.java` — full replace
+
+```java
+package com.example.vertx_todo_app.service;
+
+import com.example.vertx_todo_app.model.Todo;
+import com.example.vertx_todo_app.repository.TodoRepository;
+import io.vertx.core.json.JsonObject;
+import java.util.List;
+
+public class TodoService {
+
+  private final TodoRepository repository;
+
+  public TodoService(TodoRepository repository) {
+    this.repository = repository;
+  }
+
+  public List<Todo> listTodos() {
+    return repository.findAll();
+  }
+
+  public Todo getTodo(String id) {
+    return repository.findById(id);
+  }
+
+  public Todo createTodo(Todo todo) {
+    return repository.save(todo);
+  }
+
+  public Todo updateTodo(String id, JsonObject updates) {
+    return repository.update(id, updates);
+  }
+
+  public boolean deleteTodo(String id) {
+    return repository.deleteById(id);
+  }
+}
+```
+
+Pure pass-through change — every method now speaks `Todo` except `updateTodo`, which still takes the raw patch for the reason above.
+
+### 5. `router/TodoRouter.java` — full replace
+
+```java
+package com.example.vertx_todo_app.router;
+
+import com.example.vertx_todo_app.model.Todo;
+import com.example.vertx_todo_app.service.TodoService;
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
+import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.Router;
+
+public class TodoRouter {
+
+  public static Router create(Vertx vertx, TodoService service) {
+    Router router = Router.router(vertx);
+
+    router
+        .get("/")
+        .handler(
+            ctx ->
+                vertx
+                    .executeBlocking(
+                        () -> {
+                          try {
+                            Thread.sleep(3000); // still blocking — but off the event loop
+                          } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                          }
+                          return service.listTodos();
+                        },
+                        false)
+                    .onSuccess(ctx::json)
+                    .onFailure(err -> ctx.response().setStatusCode(500).end(err.getMessage())));
+
+    router
+        .post("/")
+        .handler(
+            ctx -> {
+              Future<Todo> parsed;
+              try {
+                parsed = Future.succeededFuture(ctx.body().asPojo(Todo.class));
+              } catch (Exception e) {
+                parsed = Future.failedFuture(new IllegalArgumentException("invalid request body: " + e.getMessage()));
+              }
+
+              parsed
+                  .compose(TodoRouter::validate)
+                  .compose(valid -> Future.succeededFuture(service.createTodo(valid)))
+                  .onSuccess(
+                      todo -> {
+                        ctx.response().setStatusCode(201);
+                        ctx.json(todo);
+                      })
+                  .onFailure(
+                      err ->
+                          ctx.response()
+                              .setStatusCode(400)
+                              .end(new JsonObject().put("error", err.getMessage()).encode()));
+            });
+
+    router
+        .get("/:id")
+        .handler(
+            ctx -> {
+              Todo todo = service.getTodo(ctx.pathParam("id"));
+              if (todo == null) {
+                ctx.response().setStatusCode(404).end();
+                return;
+              }
+              ctx.json(todo);
+            });
+
+    router
+        .put("/:id")
+        .handler(
+            ctx -> {
+              Todo updated = service.updateTodo(ctx.pathParam("id"), ctx.body().asJsonObject());
+              if (updated == null) {
+                ctx.response().setStatusCode(404).end();
+                return;
+              }
+              ctx.json(updated);
+            });
+
+    router
+        .delete("/:id")
+        .handler(
+            ctx -> {
+              if (!service.deleteTodo(ctx.pathParam("id"))) {
+                ctx.response().setStatusCode(404).end();
+                return;
+              }
+              ctx.response().setStatusCode(204).end();
+            });
+
+    return router;
+  }
+
+  private static Future<Todo> validate(Todo todo) {
+    if (todo == null || todo.title() == null || todo.title().isBlank()) {
+      return Future.failedFuture(new IllegalArgumentException("title is required"));
+    }
+    return Future.succeededFuture(todo);
+  }
+}
+```
+
+Notable simplification: `service.createTodo(valid)` now takes the `Todo` directly — the `JsonObject.mapFrom(valid)` bridge from Phase 1.4 is gone, since the whole chain is typed end-to-end now. `ctx.json(...)` accepts a `Todo`, a `List<Todo>`, or a `JsonObject` interchangeably — Vert.x encodes any of them via Jackson under the hood, so `GET`, `POST`, and `PUT` all return consistent JSON shapes without manual `.encode()` calls. `JsonArray` is no longer imported — nothing builds one manually anymore.
+
+### Full verification checklist (this closes out Phase 0 + Phase 1 entirely)
+
+```bash
+# CRUD
+curl -i -X POST localhost:8888/todos -d '{"title":"finish phase 1"}'   # 201
+curl -i localhost:8888/todos                                            # 200, ~3s due to executeBlocking sleep
+curl -i localhost:8888/todos/<id>                                       # 200
+curl -i -X PUT localhost:8888/todos/<id> -d '{"done":true}'             # 200, title unchanged
+curl -i -X DELETE localhost:8888/todos/<id>                             # 204
+curl -i localhost:8888/todos/<id>                                       # 404
+
+# error handling
+curl -i -X POST localhost:8888/todos -d '{}'                            # 400, title is required
+curl -i -X POST localhost:8888/todos -d '{"titl":"typo"}'               # 400, not 500 — the decode fix
+curl -i localhost:8888/todos/does-not-exist                             # 404
+
+# concurrency (Phase 1.1/1.3)
+for i in 1 2 3 4 5; do curl -s -o /dev/null localhost:8888/todos & done; wait   # all ~3s, not staggered
+
+# regression
+./mvnw clean test
+```
+
+With this checklist passing, Phase 0 and Phase 1 are both fully complete. Next is Phase 2 (UI hosting, files, sockets).
+
+## Phase 2.1 — Serve a basic UI with `StaticHandler`
+
+**Why now:** this is the quickest, most visible win in the whole roadmap — after this, `http://localhost:8888/` shows an actual working Todo app in a browser, not just curl output. `StaticHandler` is already part of `vertx-web` (no new dependency needed) — it's Vert.x's equivalent of Express's `express.static('public')`.
+
+### 0. First, clean up the Phase 1.1 demo delay
+
+`GET /todos` still has the intentional `Thread.sleep(3000)` from Phase 1.1 — it did its job proving the event-loop-blocking lesson, but now it'll just make the UI feel broken (every page load stalls 3s). Revert that one handler back to a plain, fast synchronous version:
+
+```java
+// TodoRouter.java — GET "/" handler, replacing the executeBlocking version from 1.3/1.5
+router.get("/").handler(ctx -> ctx.json(service.listTodos()));
+```
+
+The `executeBlocking` *pattern* is still the right tool for genuinely slow work (Phase 3's real DB calls will use something similar) — it's only pointless here because there's no actual blocking work left to offload.
+
+### 1. A bare-bones UI — no build step, no framework
+
+```html
+<!-- src/main/resources/webroot/index.html -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Vert.x Todo</title>
+  <style>
+    body { font-family: sans-serif; max-width: 480px; margin: 40px auto; }
+    li { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+    li span { flex: 1; }
+    li.done span { text-decoration: line-through; color: #888; }
+    form { display: flex; gap: 8px; margin-bottom: 16px; }
+    input[type="text"] { flex: 1; padding: 6px; }
+  </style>
+</head>
+<body>
+  <h1>Todos</h1>
+  <form id="todo-form">
+    <input type="text" id="title-input" placeholder="What needs doing?" required />
+    <button type="submit">Add</button>
+  </form>
+  <ul id="todo-list"></ul>
+
+  <script>
+    const list = document.getElementById('todo-list');
+    const form = document.getElementById('todo-form');
+    const input = document.getElementById('title-input');
+
+    async function loadTodos() {
+      const res = await fetch('/todos');
+      const todos = await res.json();
+      list.innerHTML = '';
+      todos.forEach(renderTodo);
+    }
+
+    function renderTodo(todo) {
+      const li = document.createElement('li');
+      li.className = todo.done ? 'done' : '';
+
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = todo.done;
+      checkbox.addEventListener('change', () => toggleDone(todo));
+
+      const span = document.createElement('span');
+      span.textContent = todo.title;
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.addEventListener('click', () => deleteTodo(todo));
+
+      li.append(checkbox, span, deleteBtn);
+      list.appendChild(li);
+    }
+
+    async function toggleDone(todo) {
+      await fetch(`/todos/${todo.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ done: !todo.done })
+      });
+      loadTodos();
+    }
+
+    async function deleteTodo(todo) {
+      await fetch(`/todos/${todo.id}`, { method: 'DELETE' });
+      loadTodos();
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await fetch('/todos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: input.value })
+      });
+      input.value = '';
+      loadTodos();
+    });
+
+    loadTodos();
+  </script>
+</body>
+</html>
+```
+
+This is deliberately old-school (`document.createElement`, no JSX, no state library) — it's what "the DOM" looks like underneath every React abstraction. It calls exactly the same `/todos` API you already built and tested with curl.
+
+### 2. Wire `StaticHandler` into `MainVerticle`
+
+```java
+// MainVerticle.java — add this import
+import io.vertx.ext.web.handler.StaticHandler;
+```
+
+```java
+// MainVerticle.java — add as the LAST route, after the /todos* mount
+mainRouter.route("/todos*").subRouter(TodoRouter.create(vertx, service));
+mainRouter.route("/*").handler(StaticHandler.create());
+```
+
+- **Order matters**: registering the static catch-all *after* `/todos*` means API requests are handled first; only requests that don't match `/todos*` fall through to the filesystem lookup.
+- `StaticHandler.create()` defaults to serving files out of `src/main/resources/webroot` (once compiled, that's `target/classes/webroot` on the classpath) and automatically serves `index.html` for a bare `GET /`.
+
+### Task
+
+Run the app, then open `http://localhost:8888/` in an actual browser (not curl) — you should see the Todo UI, be able to add a todo, check it off, and delete it, all backed by the same API you've been curling all along.

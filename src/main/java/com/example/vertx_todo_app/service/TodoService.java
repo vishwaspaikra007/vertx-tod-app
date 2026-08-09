@@ -1,7 +1,9 @@
 package com.example.vertx_todo_app.service;
 
+import com.example.vertx_todo_app.model.Todo;
 import com.example.vertx_todo_app.repository.TodoRepository;
 import io.vertx.core.json.JsonObject;
+
 import java.util.List;
 
 public class TodoService {
@@ -12,19 +14,19 @@ public class TodoService {
     this.repository = repository;
   }
 
-  public List<JsonObject> listTodos() {
+  public List<Todo> listTodos() {
     return this.repository.findAll();
   }
 
-  public JsonObject getTodo(String id) {
-    return this.repository.findbyId(id);
+  public Todo getTodo(String id) {
+    return this.repository.findById(id);
   }
 
-  public JsonObject createTodo(JsonObject todo) {
+  public Todo createTodo(Todo todo) {
     return this.repository.save(todo);
   }
 
-  public JsonObject updateTodo(String id, JsonObject update) {
+  public Todo updateTodo(String id, JsonObject update) {
     return this.repository.update(id, update);
   }
 

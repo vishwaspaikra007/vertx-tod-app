@@ -1,35 +1,41 @@
 package com.example.vertx_todo_app.repository;
 
+import com.example.vertx_todo_app.model.Todo;
 import io.vertx.core.json.JsonObject;
+
 import java.util.*;
 
 public class InMemoryTodoRepository implements TodoRepository {
-  private final Map<String, JsonObject> todos = new LinkedHashMap<>();
+  private final Map<String, Todo> todos = new LinkedHashMap<>();
 
   @Override
-  public List<JsonObject> findAll() {
+  public List<Todo> findAll() {
     return new ArrayList<>(todos.values());
   }
 
   @Override
-  public JsonObject findbyId(String id) {
+  public Todo findById(String id) {
     return todos.get(id);
   }
 
   @Override
-  public JsonObject save(JsonObject todo) {
+  public Todo save(Todo todo) {
     String uuid = UUID.randomUUID().toString();
-    JsonObject stored = todo.copy().put("id", uuid).put("done", false);
+    Todo stored = new Todo(uuid, todo.title(), false);
     todos.put(uuid, stored);
     return stored;
   }
 
   @Override
-  public JsonObject update(String id, JsonObject updates) {
-    JsonObject todo = todos.get(id);
-    if (todo == null) return null;
-    todo.mergeIn((updates));
-    return todo;
+  public Todo update(String id, JsonObject updates) {
+    Todo existing = todos.get(id);
+    if (existing == null) return null;
+    Todo merged = new Todo(
+      existing.id(),
+      updates.getString("title", existing.title()),
+      updates.getBoolean("done", existing.done()));
+    todos.put(id, merged);
+    return merged;
   }
 
   @Override

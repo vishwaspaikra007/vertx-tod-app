@@ -8,6 +8,16 @@
     </remote-repository>
     <remote-repository>
       <option name="id" value="central" />
+      <option name="name" value="Central Repository" />
+      <option name="url" value="https://artifactory-534893553062.d.codeartifact.ap-south-1.amazonaws.com/maven/ds-dstreet/" />
+    </remote-repository>
+    <remote-repository>
+      <option name="id" value="mvn-central" />
+      <option name="name" value="Central Repository" />
+      <option name="url" value="https://artifactory-534893553062.d.codeartifact.ap-south-1.amazonaws.com/maven/ds-dstreet/" />
+    </remote-repository>
+    <remote-repository>
+      <option name="id" value="central" />
       <option name="name" value="Maven Central repository" />
       <option name="url" value="https://repo1.maven.org/maven2" />
     </remote-repository>
@@ -15,6 +25,26 @@
       <option name="id" value="jboss.community" />
       <option name="name" value="JBoss Community repository" />
       <option name="url" value="https://repository.jboss.org/nexus/content/repositories/public/" />
+    </remote-repository>
+    <remote-repository>
+      <option name="id" value="projectlombok.org" />
+      <option name="name" value="projectlombok.org" />
+      <option name="url" value="https://artifactory-534893553062.d.codeartifact.ap-south-1.amazonaws.com/maven/ds-dstreet/" />
+    </remote-repository>
+    <remote-repository>
+      <option name="id" value="jcenter" />
+      <option name="name" value="jcenter" />
+      <option name="url" value="https://artifactory-534893553062.d.codeartifact.ap-south-1.amazonaws.com/maven/ds-dstreet/" />
+    </remote-repository>
+    <remote-repository>
+      <option name="id" value="artifactory-ds-dstreet" />
+      <option name="name" value="artifactory-ds-dstreet" />
+      <option name="url" value="https://artifactory-534893553062.d.codeartifact.ap-south-1.amazonaws.com/maven/ds-dstreet/" />
+    </remote-repository>
+    <remote-repository>
+      <option name="id" value="confluent" />
+      <option name="name" value="confluent" />
+      <option name="url" value="https://packages.confluent.io/maven/" />
     </remote-repository>
   </component>
 </project>
