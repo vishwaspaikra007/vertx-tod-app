@@ -33,4 +33,8 @@ public class TodoService {
   public Boolean deleteTodo(String id) {
     return this.repository.deleteById((id));
   }
+
+  public Todo attachFile(String id, String attachmentPath) {
+    return repository.attach(id, attachmentPath);
+  }
 }

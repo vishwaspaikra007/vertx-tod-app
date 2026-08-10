@@ -15,4 +15,6 @@ public interface TodoRepository {
   Todo update(String id, JsonObject updates);
 
   Boolean deleteById(String id);
+
+  Todo attach(String id, String attachment);
 }

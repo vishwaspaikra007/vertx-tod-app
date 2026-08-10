@@ -42,4 +42,13 @@ public class InMemoryTodoRepository implements TodoRepository {
   public Boolean deleteById(String id) {
     return todos.remove(id) != null;
   }
+
+  @Override
+  public Todo attach(String id, String attachmentPath) {
+    Todo existing = todos.get(id);
+    if(existing == null) return null;
+    Todo updated = new Todo(existing.id(), existing.title(), existing.done(), attachmentPath);
+    todos.put(id, updated);
+    return updated;
+  }
 }

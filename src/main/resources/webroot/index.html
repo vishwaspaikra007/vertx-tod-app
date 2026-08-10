@@ -1,0 +1,84 @@
+<!-- src/main/resources/webroot/index.html -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Vert.x Todo</title>
+  <style>
+    body { font-family: sans-serif; max-width: 480px; margin: 40px auto; }
+    li { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+    li span { flex: 1; }
+    li.done span { text-decoration: line-through; color: #888; }
+    form { display: flex; gap: 8px; margin-bottom: 16px; }
+    input[type="text"] { flex: 1; padding: 6px; }
+  </style>
+</head>
+<body>
+<h1>Todos</h1>
+<form id="todo-form">
+  <input type="text" id="title-input" placeholder="What needs doing?" required />
+  <button type="submit">Add</button>
+</form>
+<ul id="todo-list"></ul>
+
+<script>
+  const list = document.getElementById('todo-list');
+  const form = document.getElementById('todo-form');
+  const input = document.getElementById('title-input');
+
+  async function loadTodos() {
+    const res = await fetch('/todos');
+    const todos = await res.json();
+    list.innerHTML = '';
+    todos.forEach(renderTodo);
+  }
+
+  function renderTodo(todo) {
+    const li = document.createElement('li');
+    li.className = todo.done ? 'done' : '';
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = todo.done;
+    checkbox.addEventListener('change', () => toggleDone(todo));
+
+    const span = document.createElement('span');
+    span.textContent = todo.title;
+
+    const deleteBtn = document.createElement('button');
+    deleteBtn.textContent = 'Delete';
+    deleteBtn.addEventListener('click', () => deleteTodo(todo));
+
+    li.append(checkbox, span, deleteBtn);
+    list.appendChild(li);
+  }
+
+  async function toggleDone(todo) {
+    await fetch(`/todos/${todo.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ done: !todo.done })
+    });
+    loadTodos();
+  }
+
+  async function deleteTodo(todo) {
+    await fetch(`/todos/${todo.id}`, { method: 'DELETE' });
+    loadTodos();
+  }
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await fetch('/todos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: input.value })
+    });
+    input.value = '';
+    loadTodos();
+  });
+
+  loadTodos();
+</script>
+</body>
+</html>

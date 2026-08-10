@@ -5,7 +5,10 @@ import com.example.vertx_todo_app.service.TodoService;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.FileUpload;
 import io.vertx.ext.web.Router;
+
+import java.util.List;
 
 public class TodoRouter {
   private static Future<Todo> validate(Todo todo) {
@@ -17,6 +20,12 @@ public class TodoRouter {
 
   public static Router create(Vertx vertx, TodoService service) {
     Router router = Router.router(vertx);
+
+    try {
+      vertx.fileSystem().mkdirBlocking("attachments");
+    } catch (Exception ignored) {
+
+    }
 
     router
         .get("/")
@@ -85,6 +94,48 @@ public class TodoRouter {
               }
               ctx.response().setStatusCode(204).end();
             });
+
+    router
+      .post("/:id/attachment")
+      .handler(ctx -> {
+        String id = ctx.pathParam("id");
+
+        if(service.getTodo(id) == null) {
+          ctx.response().setStatusCode(400).end();
+          return;
+        }
+
+        List<FileUpload> uploads = ctx.fileUploads();
+        if(uploads.isEmpty()) {
+          ctx.response()
+            .setStatusCode(400)
+            .end(new JsonObject().put("error", "no file uploaded").encode());
+          return;
+        }
+
+        FileUpload upload = uploads.get(0);
+        String destPath = "attachments/" + id + "-" + upload.fileName();
+
+        vertx
+          .fileSystem()
+          .readFile(upload.uploadedFileName())
+          .compose(buffer -> vertx.fileSystem().writeFile(destPath, buffer))
+          .onSuccess(v -> ctx.json(service.attachFile(id, destPath)))
+          .onFailure(
+            err ->
+            ctx.response().setStatusCode(500).end(new JsonObject().put("error", err.getMessage()).encode()));
+      });
+
+    router.get("/:id/attachment")
+      .handler(ctx -> {
+        String id = ctx.pathParam("id");
+        Todo todo = service.getTodo(id);
+        if(todo == null) {
+          ctx.response().setStatusCode(400).end();
+          return;
+        }
+        ctx.response().sendFile(todo.attachment());
+      });
 
     return router;
   }

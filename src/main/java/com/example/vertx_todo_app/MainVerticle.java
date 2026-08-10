@@ -8,6 +8,7 @@ import io.vertx.core.Future;
 import io.vertx.core.VerticleBase;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.handler.BodyHandler;
+import io.vertx.ext.web.handler.StaticHandler;
 
 public class MainVerticle extends VerticleBase {
 
@@ -20,6 +21,7 @@ public class MainVerticle extends VerticleBase {
     Router mainRouter = Router.router(vertx);
     mainRouter.route().handler(BodyHandler.create());
     mainRouter.route("/todos*").subRouter(TodoRouter.create(vertx, service));
+    mainRouter.route("/*").handler(StaticHandler.create());
 
     return vertx
         .createHttpServer()

@@ -1770,3 +1770,144 @@ mainRouter.route("/*").handler(StaticHandler.create());
 ### Task
 
 Run the app, then open `http://localhost:8888/` in an actual browser (not curl) — you should see the Todo UI, be able to add a todo, check it off, and delete it, all backed by the same API you've been curling all along.
+
+## Phase 2.2 — File uploads: attach a file to a todo
+
+**Why now:** this is the natural next step after basic UI hosting — Vert.x's async `FileSystem` API (`vertx.fileSystem()...`) reads/writes files without blocking the event loop, the same non-blocking philosophy from Phase 1.1/1.3, just applied to disk I/O instead of CPU work. It also reuses `Future.compose()` from Phase 1.2, so this ties three earlier lessons together in one feature: `POST /todos/:id/attachment` accepts a multipart upload and stores the file path on the todo.
+
+### 1. `model/Todo.java` — add an `attachment` field, keep old call sites working
+
+```java
+package com.example.vertx_todo_app.model;
+
+public record Todo(String id, String title, boolean done, String attachment) {
+  public Todo(String id, String title, boolean done) {
+    this(id, title, done, null);
+  }
+}
+```
+
+The 3-arg constructor delegates to the canonical 4-arg one with `attachment = null` — so every existing `new Todo(id, title, done)` call site in `InMemoryTodoRepository` keeps compiling unchanged. Jackson (for `POST /todos` parsing) always uses the canonical constructor regardless, so a client still sending just `{"title": "..."}` works fine — `attachment` comes out `null`.
+
+### 2. `repository/TodoRepository.java` — add one method
+
+```java
+Todo attach(String id, String attachmentPath);
+```
+
+### 3. `repository/InMemoryTodoRepository.java` — implement it
+
+```java
+@Override
+public Todo attach(String id, String attachmentPath) {
+  Todo existing = todos.get(id);
+  if (existing == null) return null;
+  Todo updated = new Todo(existing.id(), existing.title(), existing.done(), attachmentPath);
+  todos.put(id, updated);
+  return updated;
+}
+```
+
+Same immutable-update pattern as `update()` from Phase 1.5 — build a new record, re-`put` it.
+
+### 4. `service/TodoService.java` — pass-through
+
+```java
+public Todo attachFile(String id, String attachmentPath) {
+  return repository.attach(id, attachmentPath);
+}
+```
+
+### 5. `router/TodoRouter.java` — the upload route
+
+First, one setup line at the top of `create(...)`, before the routes are registered:
+
+```java
+public static Router create(Vertx vertx, TodoService service) {
+  Router router = Router.router(vertx);
+  try {
+    vertx.fileSystem().mkdirsBlocking("attachments");
+  } catch (Exception ignored) {
+    // already exists from a previous run
+  }
+  // ...existing routes unchanged...
+```
+
+- `mkdirsBlocking` is a genuinely blocking call — normally against the Phase 1.1 rule — but it's fine here because it runs **once at startup**, not per-request. The "never block the event loop" rule is about the hot request path, not one-time initialization.
+
+Then the new route:
+
+```java
+router
+    .post("/:id/attachment")
+    .handler(
+        ctx -> {
+          String id = ctx.pathParam("id");
+
+          if (service.getTodo(id) == null) {
+            ctx.response().setStatusCode(404).end();
+            return;
+          }
+
+          List<FileUpload> uploads = ctx.fileUploads();
+          if (uploads.isEmpty()) {
+            ctx.response()
+                .setStatusCode(400)
+                .end(new JsonObject().put("error", "no file uploaded").encode());
+            return;
+          }
+
+          FileUpload upload = uploads.get(0);
+          String destPath = "attachments/" + id + "-" + upload.fileName();
+
+          vertx
+              .fileSystem()
+              .readFile(upload.uploadedFileName())
+              .compose(buffer -> vertx.fileSystem().writeFile(destPath, buffer))
+              .onSuccess(v -> ctx.json(service.attachFile(id, destPath)))
+              .onFailure(
+                  err ->
+                      ctx.response()
+                          .setStatusCode(500)
+                          .end(new JsonObject().put("error", err.getMessage()).encode()));
+        });
+```
+
+- `ctx.fileUploads()` is populated automatically by the `BodyHandler` already mounted globally in `MainVerticle` — it parses `multipart/form-data` requests and writes each part to a temp file for you (default temp dir: `file-uploads/`). `upload.uploadedFileName()` is that temp path; `upload.fileName()` is the original filename the client sent.
+- `.readFile(...).compose(buffer -> .writeFile(...))` — reads the temp upload's bytes, then writes them to a permanent, todo-scoped path. Two genuinely async, non-blocking disk operations chained exactly like Phase 1.2's `validate().compose(...)`.
+- Checking `service.getTodo(id) == null` *before* touching the filesystem avoids wasted I/O for a todo that doesn't exist.
+
+**Optional — a matching download route**, since you'll want to verify the file actually made it:
+
+```java
+router
+    .get("/:id/attachment")
+    .handler(
+        ctx -> {
+          Todo todo = service.getTodo(ctx.pathParam("id"));
+          if (todo == null || todo.attachment() == null) {
+            ctx.response().setStatusCode(404).end();
+            return;
+          }
+          ctx.response().sendFile(todo.attachment());
+        });
+```
+
+`ctx.response().sendFile(path)` is Vert.x's async, non-blocking file-serving helper — a different (higher-level) API than `fileSystem()`, worth knowing exists for exactly this "just stream a file back" case.
+
+### Import needed
+
+```java
+import io.vertx.ext.web.FileUpload;
+```
+
+### Task
+
+```bash
+echo "hello from an attachment" > /tmp/test.txt
+
+curl -i -X POST localhost:8888/todos/<id>/attachment -F "file=@/tmp/test.txt"
+curl -i localhost:8888/todos/<id>          # "attachment" field now populated
+curl -i localhost:8888/todos/<id>/attachment --output /tmp/downloaded.txt
+diff /tmp/test.txt /tmp/downloaded.txt     # should match
+```
