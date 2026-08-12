@@ -4,18 +4,30 @@ import com.example.vertx_todo_app.model.Todo;
 import com.example.vertx_todo_app.service.TodoService;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
+import io.vertx.core.http.ServerWebSocket;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.FileUpload;
 import io.vertx.ext.web.Router;
 
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class TodoRouter {
+  private static final Set<ServerWebSocket> subscribers = ConcurrentHashMap.newKeySet();
+
   private static Future<Todo> validate(Todo todo) {
     if(todo == null || todo.title() == null || todo.title().isBlank()) {
       return Future.failedFuture(new IllegalArgumentException("title is required"));
     }
     return Future.succeededFuture(todo);
+  }
+
+  private static void broadcast(Set<ServerWebSocket> subscribers, JsonObject payload) {
+    String message = payload.encode();
+    for(ServerWebSocket ws: subscribers) {
+      ws.writeTextMessage(message);
+    }
   }
 
   public static Router create(Vertx vertx, TodoService service) {
@@ -26,6 +38,17 @@ public class TodoRouter {
     } catch (Exception ignored) {
 
     }
+
+    router
+      .get("/stream")
+        .handler(ctx -> {
+          ctx.request().toWebSocket()
+            .onSuccess(ws -> {
+              subscribers.add(ws);
+              ws.closeHandler(v -> subscribers.remove(ws));
+            })
+            .onFailure(err -> ctx.response().setStatusCode(400).end());
+        });
 
     router
         .get("/")
@@ -52,6 +75,7 @@ public class TodoRouter {
                   todo -> {
                     ctx.response().setStatusCode(201);
                     ctx.json(todo);
+                    broadcast(subscribers, new JsonObject().put("event", "created").put("todo", todo));
                   })
                 .onFailure(err -> ctx.response()
                   .setStatusCode(400)
@@ -82,6 +106,7 @@ public class TodoRouter {
                 return;
               }
               ctx.json(updated);
+              broadcast(subscribers, new JsonObject().put("event", "updated").put("todo", JsonObject.mapFrom(updated)));
             });
 
     router
@@ -93,6 +118,7 @@ public class TodoRouter {
                 return;
               }
               ctx.response().setStatusCode(204).end();
+              broadcast(subscribers, new JsonObject().put("event", "deleted").put("id", ctx.pathParam("id")));
             });
 
     router

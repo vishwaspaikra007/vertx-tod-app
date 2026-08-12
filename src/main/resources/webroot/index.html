@@ -26,6 +26,9 @@
   const form = document.getElementById('todo-form');
   const input = document.getElementById('title-input');
 
+  const ws = new WebSocket(`ws://${location.host}/todos/stream`);
+  ws.addEventListener('message', () => loadTodos());
+
   async function loadTodos() {
     const res = await fetch('/todos');
     const todos = await res.json();
@@ -59,12 +62,10 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ done: !todo.done })
     });
-    loadTodos();
   }
 
   async function deleteTodo(todo) {
     await fetch(`/todos/${todo.id}`, { method: 'DELETE' });
-    loadTodos();
   }
 
   form.addEventListener('submit', async (e) => {
@@ -75,7 +76,6 @@
       body: JSON.stringify({ title: input.value })
     });
     input.value = '';
-    loadTodos();
   });
 
   loadTodos();

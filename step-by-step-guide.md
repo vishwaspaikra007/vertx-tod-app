@@ -1911,3 +1911,110 @@ curl -i localhost:8888/todos/<id>          # "attachment" field now populated
 curl -i localhost:8888/todos/<id>/attachment --output /tmp/downloaded.txt
 diff /tmp/test.txt /tmp/downloaded.txt     # should match
 ```
+
+## Phase 2.3 — Live updates over WebSocket
+
+**Why now:** closes out the original Phase 2 scope (UI hosting → files → sockets) from the planner. Every mutation in `index.html` right now ends by calling `loadTodos()` itself — the client has to ask the server to re-fetch after every change it makes. A WebSocket flips that: the server pushes "something changed," and any tab watching updates without asking — including *other* tabs that didn't make the change. That's the one thing a `fetch()`-based UI can't do.
+
+**Scope note:** broadcasting here uses a plain in-memory `Set<ServerWebSocket>` inside `TodoRouter`, not Vert.x's event bus. That's deliberate — the event bus (Phase 6) solves verticle-to-verticle messaging, which matters once routing and storage might live in *different* verticles/processes. Right now there's one verticle, so a shared `Set` is the simplest way to see a server-push work at all; don't reach for the event bus until Phase 6 actually gives you a second verticle to talk to.
+
+### 1. Track connected sockets
+
+```java
+// TodoRouter.java — inside create(), before routes are registered
+Set<ServerWebSocket> subscribers = ConcurrentHashMap.newKeySet();
+```
+
+- A plain `HashSet` isn't safe here: WebSocket connects/disconnects and every route handler technically run on the event loop, but Vert.x can run several event-loop threads for different connections concurrently — so this needs a thread-safe set. `ConcurrentHashMap.newKeySet()` is the standard JDK way to get one.
+- It's a local variable, not a field — `create()` runs once at startup, and every lambda defined inside it (the new `/stream` route, plus the existing `POST`/`PUT`/`DELETE` handlers) captures this same `subscribers` instance for the lifetime of the app, the same way `todos` was a local before Phase 0 promoted it to a repository field.
+
+### 2. The WebSocket upgrade route
+
+```java
+// TodoRouter.java — new route
+router.get("/stream").handler(ctx -> {
+  ctx.request().toWebSocket()
+      .onSuccess(ws -> {
+        subscribers.add(ws);
+        ws.closeHandler(v -> subscribers.remove(ws));
+      })
+      .onFailure(err -> ctx.response().setStatusCode(400).end());
+});
+```
+
+- `ctx.request().toWebSocket()` — Vert.x 4's way to upgrade an ordinary HTTP request to a WebSocket *from inside a route handler*, instead of registering a separate `httpServer.webSocketHandler(...)` at the server level like older Vert.x code does. That's why this can live in `TodoRouter` as just another route, mounted under `/todos*` exactly like everything else.
+- It returns a `Future<ServerWebSocket>` — succeeds once the handshake completes, the same `Future`/`.onSuccess()`/`.onFailure()` shape as every other async call in this file since Phase 1.2.
+- `ws.closeHandler(...)` removes the socket from `subscribers` when the client disconnects (tab closed, network drop) — without this, `subscribers` would leak a dead socket reference for every closed tab, and every future broadcast would waste a write attempting to reach it.
+
+Because `TodoRouter` is mounted at `/todos*`, this becomes reachable at `ws://localhost:8888/todos/stream`.
+
+### 3. A broadcast helper
+
+```java
+// TodoRouter.java — private helper, near validate()
+private static void broadcast(Set<ServerWebSocket> subscribers, JsonObject payload) {
+  String message = payload.encode();
+  for (ServerWebSocket ws : subscribers) {
+    ws.writeTextMessage(message);
+  }
+}
+```
+
+Takes a plain `JsonObject` rather than a typed `Todo`, since the delete case below has no `Todo` left to send once it's removed from the repository — this keeps one helper usable by all three mutation routes instead of overloading it per event type.
+
+### 4. Call it from the three mutation handlers
+
+```java
+// POST "/" — inside .onSuccess(todo -> { ... })
+.onSuccess(
+    todo -> {
+      ctx.response().setStatusCode(201);
+      ctx.json(todo);
+      broadcast(subscribers, new JsonObject().put("event", "created").put("todo", JsonObject.mapFrom(todo)));
+    })
+```
+
+```java
+// PUT "/:id" — after computing `updated`, before the existing ctx.json(updated)
+ctx.json(updated);
+broadcast(subscribers, new JsonObject().put("event", "updated").put("todo", JsonObject.mapFrom(updated)));
+```
+
+```java
+// DELETE "/:id" — after the existing 204, using the id (the Todo itself no longer exists to send)
+ctx.response().setStatusCode(204).end();
+broadcast(subscribers, new JsonObject().put("event", "deleted").put("id", ctx.pathParam("id")));
+```
+
+### 5. Imports needed
+
+```java
+import io.vertx.core.http.ServerWebSocket;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+```
+
+### 6. Client side — replace manual refetching with the push
+
+```html
+<!-- index.html — add right after the input/form/list lookups -->
+<script>
+  const ws = new WebSocket(`ws://${location.host}/todos/stream`);
+  ws.addEventListener('message', () => loadTodos());
+</script>
+```
+
+Then **remove** the `loadTodos();` call at the end of `toggleDone()`, `deleteTodo()`, and the form's `submit` handler — the server pushing a `message` event now triggers the same reload, so the client no longer has to ask for itself. This is the point of the exercise: with those calls removed, a change **only** shows up in a tab because of the WebSocket, not because that tab made the request.
+
+### Task — prove it with two tabs, not one
+
+```
+1. Open http://localhost:8888/ in two separate browser tabs, side by side.
+2. Add a todo in tab A → it appears in tab B without touching tab B.
+3. Check a todo off in tab A → tab B's checkbox updates on its own.
+4. Delete a todo in tab A → it disappears from tab B's list.
+```
+
+If tab B only updates when you made the change yourself in that same tab, the WebSocket isn't actually wired up — check the `closeHandler`/`toWebSocket()` step, and confirm the browser console (F12 → Network → WS) shows an open connection to `/todos/stream`.
+
+This closes out Phase 2 (UI hosting, files, sockets) in full. Next is Phase 3 — swapping `InMemoryTodoRepository` for real Postgres persistence.
