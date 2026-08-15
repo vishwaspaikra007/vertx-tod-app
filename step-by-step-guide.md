@@ -2017,4 +2017,472 @@ Then **remove** the `loadTodos();` call at the end of `toggleDone()`, `deleteTod
 
 If tab B only updates when you made the change yourself in that same tab, the WebSocket isn't actually wired up — check the `closeHandler`/`toWebSocket()` step, and confirm the browser console (F12 → Network → WS) shows an open connection to `/todos/stream`.
 
+## Phase 3.1 — Make the storage layer async (still in-memory)
+
+**Why now:** this opens Phase 3 (persistence), and it corrects a claim made earlier in this guide. The Phase 3 blurb said the payoff of Phase 0's interface work would be that *"`TodoService` and `TodoRouter` don't change at all"* when `InMemoryTodoRepository` becomes `PostgresTodoRepository`. That's wrong as written. The reactive Postgres client is **async** — every query returns a `Future<RowSet<Row>>`, because a network round-trip to the database must never block the event loop (Phase 1.1's whole lesson). But `TodoRepository` today is declared *synchronously*:
+
+```java
+List<Todo> findAll();     // "give me the answer right now"
+```
+
+There is no honest way for a Postgres implementation to satisfy that signature. It would have to `.await()` / block the event loop to produce a `List<Todo>`, which reintroduces exactly the bug Phase 1.1 demonstrated and Phase 1.3 fixed. The interface itself has to become async:
+
+```java
+Future<List<Todo>> findAll();   // "here's a receipt; the answer arrives later"
+```
+
+Phase 0's interface still pays off — but it pays off *after* this step, not instead of it. Doing the async conversion **now, while the implementation is still a `LinkedHashMap`**, is deliberate:
+
+- The map is instantaneous and cannot fail, so every compile error and behavior change you hit is purely about `Future` plumbing — not about connection strings, SQL typos, or a container that isn't up yet.
+- The Phase 1.5 curl checklist still applies unchanged. If all of it passes after this step, the async refactor is provably correct in isolation.
+- *Then* Postgres genuinely is a drop-in: one new class implementing the same async interface, one line changed in `MainVerticle`.
+
+**No new dependency** — `Future` is already in `vertx-core`, and nothing in `pom.xml` changes. This is a pure refactor.
+
+### The one design decision: what "not found" means
+
+Keep the existing convention — a **succeeded** `Future` carrying `null` means "no such row". Don't switch to a failed `Future` for missing records. The distinction matters more once a real database is behind it:
+
+| Outcome | Meaning | HTTP |
+|---|---|---|
+| succeeded with a `Todo` | found it | 200 |
+| succeeded with `null` | queried fine, no such row | 404 |
+| **failed** | the query itself broke — connection dropped, bad SQL, timeout | 500 |
+
+If "not found" were a failure, you couldn't tell a missing todo apart from a dead database, and both would render as the same error to the client.
+
+### 1. `repository/TodoRepository.java` — full replace
+
+```java
+package com.example.vertx_todo_app.repository;
+
+import com.example.vertx_todo_app.model.Todo;
+import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
+
+import java.util.List;
+
+public interface TodoRepository {
+  Future<List<Todo>> findAll();
+
+  Future<Todo> findById(String id);
+
+  Future<Todo> save(Todo todo);
+
+  Future<Todo> update(String id, JsonObject updates);
+
+  Future<Boolean> deleteById(String id);
+
+  Future<Todo> attach(String id, String attachment);
+}
+```
+
+Only the return types changed — every method name and parameter list is identical. That's the shape of a good refactor: the *contract's vocabulary* is stable, only its timing model moved.
+
+### 2. `repository/InMemoryTodoRepository.java` — full replace
+
+```java
+package com.example.vertx_todo_app.repository;
+
+import com.example.vertx_todo_app.model.Todo;
+import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
+
+import java.util.*;
+
+public class InMemoryTodoRepository implements TodoRepository {
+  private final Map<String, Todo> todos = new LinkedHashMap<>();
+
+  @Override
+  public Future<List<Todo>> findAll() {
+    return Future.succeededFuture(new ArrayList<>(todos.values()));
+  }
+
+  @Override
+  public Future<Todo> findById(String id) {
+    return Future.succeededFuture(todos.get(id));
+  }
+
+  @Override
+  public Future<Todo> save(Todo todo) {
+    String uuid = UUID.randomUUID().toString();
+    Todo stored = new Todo(uuid, todo.title(), false);
+    todos.put(uuid, stored);
+    return Future.succeededFuture(stored);
+  }
+
+  @Override
+  public Future<Todo> update(String id, JsonObject updates) {
+    Todo existing = todos.get(id);
+    if (existing == null) return Future.succeededFuture();
+    Todo merged =
+        new Todo(
+            existing.id(),
+            updates.getString("title", existing.title()),
+            updates.getBoolean("done", existing.done()),
+            existing.attachment());
+    todos.put(id, merged);
+    return Future.succeededFuture(merged);
+  }
+
+  @Override
+  public Future<Boolean> deleteById(String id) {
+    return Future.succeededFuture(todos.remove(id) != null);
+  }
+
+  @Override
+  public Future<Todo> attach(String id, String attachmentPath) {
+    Todo existing = todos.get(id);
+    if (existing == null) return Future.succeededFuture();
+    Todo updated = new Todo(existing.id(), existing.title(), existing.done(), attachmentPath);
+    todos.put(id, updated);
+    return Future.succeededFuture(updated);
+  }
+}
+```
+
+Three things to notice:
+
+- **`Future.succeededFuture(x)` wraps a value that's already available** in an already-completed `Future`. Node analogy: `Promise.resolve(x)`. Nothing becomes slower or concurrent — the callback in `.onSuccess()` fires immediately on the calling thread. The `Future` here is purely about *type compatibility* with the interface, so a genuinely-later implementation can slot in unchanged.
+- **`Future.succeededFuture()` (no argument)** is the idiomatic way to say "succeeded, with a `null` result" — clearer than `succeededFuture(null)`, which forces Java to infer the type parameter from the return position.
+- **A bug fixed in `update()`:** the current version calls the 3-arg `Todo` constructor, which defaults `attachment` to `null`. So uploading a file to a todo and then checking its box (`PUT /todos/:id`) silently **erased the attachment path** — the file stayed on disk, orphaned, and `GET /todos/:id/attachment` broke afterward. The 4-arg constructor with `existing.attachment()` carries it through. The regression test for this is in the Task block below.
+
+### 3. `service/TodoService.java` — full replace
+
+```java
+package com.example.vertx_todo_app.service;
+
+import com.example.vertx_todo_app.model.Todo;
+import com.example.vertx_todo_app.repository.TodoRepository;
+import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
+
+import java.util.List;
+
+public class TodoService {
+
+  private final TodoRepository repository;
+
+  public TodoService(TodoRepository repository) {
+    this.repository = repository;
+  }
+
+  public Future<List<Todo>> listTodos() {
+    return this.repository.findAll();
+  }
+
+  public Future<Todo> getTodo(String id) {
+    return this.repository.findById(id);
+  }
+
+  public Future<Todo> createTodo(Todo todo) {
+    return this.repository.save(todo);
+  }
+
+  public Future<Todo> updateTodo(String id, JsonObject update) {
+    return this.repository.update(id, update);
+  }
+
+  public Future<Boolean> deleteTodo(String id) {
+    return this.repository.deleteById(id);
+  }
+
+  public Future<Todo> attachFile(String id, String attachmentPath) {
+    return this.repository.attach(id, attachmentPath);
+  }
+}
+```
+
+Signature changes only — every body is still a one-line pass-through. Note that the service **does not** `.onSuccess()` or unwrap anything: it hands the unresolved `Future` straight up to the router. A middle layer that awaited results just to return them would serialize the whole chain for no reason. Pass the receipt along; let the layer that actually writes the HTTP response be the one to open it.
+
+### 4. `router/TodoRouter.java` — full replace
+
+This is where the real work is: every handler that used to read a value now has to *wait* for one.
+
+```java
+package com.example.vertx_todo_app.router;
+
+import com.example.vertx_todo_app.model.Todo;
+import com.example.vertx_todo_app.service.TodoService;
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
+import io.vertx.core.http.ServerWebSocket;
+import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.FileUpload;
+import io.vertx.ext.web.Router;
+import io.vertx.ext.web.RoutingContext;
+
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class TodoRouter {
+  private static final Set<ServerWebSocket> subscribers = ConcurrentHashMap.newKeySet();
+
+  private static Future<Todo> validate(Todo todo) {
+    if (todo == null || todo.title() == null || todo.title().isBlank()) {
+      return Future.failedFuture(new IllegalArgumentException("title is required"));
+    }
+    return Future.succeededFuture(todo);
+  }
+
+  private static void broadcast(Set<ServerWebSocket> subscribers, JsonObject payload) {
+    String message = payload.encode();
+    for (ServerWebSocket ws : subscribers) {
+      ws.writeTextMessage(message);
+    }
+  }
+
+  private static void fail(RoutingContext ctx, int status, String message) {
+    ctx.response()
+        .setStatusCode(status)
+        .end(new JsonObject().put("error", message).encode());
+  }
+
+  public static Router create(Vertx vertx, TodoService service) {
+    Router router = Router.router(vertx);
+
+    try {
+      vertx.fileSystem().mkdirBlocking("attachments");
+    } catch (Exception ignored) {
+
+    }
+
+    router
+        .get("/stream")
+        .handler(
+            ctx -> {
+              ctx.request()
+                  .toWebSocket()
+                  .onSuccess(
+                      ws -> {
+                        subscribers.add(ws);
+                        ws.closeHandler(v -> subscribers.remove(ws));
+                      })
+                  .onFailure(err -> ctx.response().setStatusCode(400).end());
+            });
+
+    router
+        .get("/")
+        .handler(
+            ctx ->
+                service
+                    .listTodos()
+                    .onSuccess(ctx::json)
+                    .onFailure(err -> fail(ctx, 500, err.getMessage())));
+
+    router
+        .post("/")
+        .handler(
+            ctx -> {
+              Future<Todo> parsed;
+              try {
+                parsed = Future.succeededFuture(ctx.body().asPojo(Todo.class));
+              } catch (Exception err) {
+                parsed =
+                    Future.failedFuture(
+                        new IllegalArgumentException("invalid request body" + err.getMessage()));
+              }
+
+              parsed
+                  .compose(TodoRouter::validate)
+                  .compose(service::createTodo)
+                  .onSuccess(
+                      todo -> {
+                        ctx.response().setStatusCode(201);
+                        ctx.json(todo);
+                        broadcast(
+                            subscribers,
+                            new JsonObject()
+                                .put("event", "created")
+                                .put("todo", JsonObject.mapFrom(todo)));
+                      })
+                  .onFailure(err -> fail(ctx, 400, err.getMessage()));
+            });
+
+    router
+        .get("/:id")
+        .handler(
+            ctx ->
+                service
+                    .getTodo(ctx.pathParam("id"))
+                    .onSuccess(
+                        todo -> {
+                          if (todo == null) {
+                            ctx.response().setStatusCode(404).end();
+                            return;
+                          }
+                          ctx.json(todo);
+                        })
+                    .onFailure(err -> fail(ctx, 500, err.getMessage())));
+
+    router
+        .put("/:id")
+        .handler(
+            ctx ->
+                service
+                    .updateTodo(ctx.pathParam("id"), ctx.body().asJsonObject())
+                    .onSuccess(
+                        updated -> {
+                          if (updated == null) {
+                            ctx.response().setStatusCode(404).end();
+                            return;
+                          }
+                          ctx.json(updated);
+                          broadcast(
+                              subscribers,
+                              new JsonObject()
+                                  .put("event", "updated")
+                                  .put("todo", JsonObject.mapFrom(updated)));
+                        })
+                    .onFailure(err -> fail(ctx, 500, err.getMessage())));
+
+    router
+        .delete("/:id")
+        .handler(
+            ctx -> {
+              String id = ctx.pathParam("id");
+              service
+                  .deleteTodo(id)
+                  .onSuccess(
+                      deleted -> {
+                        if (!deleted) {
+                          ctx.response().setStatusCode(404).end();
+                          return;
+                        }
+                        ctx.response().setStatusCode(204).end();
+                        broadcast(
+                            subscribers,
+                            new JsonObject().put("event", "deleted").put("id", id));
+                      })
+                  .onFailure(err -> fail(ctx, 500, err.getMessage()));
+            });
+
+    router
+        .post("/:id/attachment")
+        .handler(
+            ctx -> {
+              String id = ctx.pathParam("id");
+              List<FileUpload> uploads = ctx.fileUploads();
+
+              service
+                  .getTodo(id)
+                  .compose(
+                      todo -> {
+                        if (todo == null) {
+                          return Future.failedFuture(
+                              new IllegalArgumentException("todo not found"));
+                        }
+                        if (uploads.isEmpty()) {
+                          return Future.failedFuture(
+                              new IllegalArgumentException("no file uploaded"));
+                        }
+                        FileUpload upload = uploads.get(0);
+                        String destPath = "attachments/" + id + "-" + upload.fileName();
+                        return vertx
+                            .fileSystem()
+                            .readFile(upload.uploadedFileName())
+                            .compose(buffer -> vertx.fileSystem().writeFile(destPath, buffer))
+                            .map(v -> destPath);
+                      })
+                  .compose(destPath -> service.attachFile(id, destPath))
+                  .onSuccess(ctx::json)
+                  .onFailure(err -> fail(ctx, 400, err.getMessage()));
+            });
+
+    router
+        .get("/:id/attachment")
+        .handler(
+            ctx ->
+                service
+                    .getTodo(ctx.pathParam("id"))
+                    .onSuccess(
+                        todo -> {
+                          if (todo == null || todo.attachment() == null) {
+                            ctx.response().setStatusCode(404).end();
+                            return;
+                          }
+                          ctx.response().sendFile(todo.attachment());
+                        })
+                    .onFailure(err -> fail(ctx, 500, err.getMessage())));
+
+    return router;
+  }
+}
+```
+
+### What actually changed in the router, and why each one matters
+
+**`.compose(valid -> Future.succeededFuture(service.createTodo(valid)))` → `.compose(service::createTodo)`.** That wrapper only ever existed to smuggle a synchronous call into a `Future` chain — Phase 1.2 had to write it because `createTodo` returned a bare `Todo`. Now that the service returns a `Future` itself, the chain composes directly and a method reference suffices. This is the clearest signal that the async interface is the *right* shape: the plumbing that fought the type system disappears.
+
+**Every `if (x == null) { …; return; }` guard moved inside `.onSuccess(…)`.** It looks like the same code, but the `return` now exits the *lambda*, not the route handler. That's fine here — the lambda has nothing after the guard — but it's the classic async trap: a `return` inside a callback cannot stop code that follows the callback in the enclosing method. If you ever add a line after `service.getTodo(...)`, it runs **before** the `onSuccess` body, not after it. Same rule as returning from inside a `.then()` in JS.
+
+**`.map()` vs `.compose()` in the upload chain.** Both transform a `Future`'s value, and the difference is what your function returns:
+
+| | your function returns | use when |
+|---|---|---|
+| `.map(v -> destPath)` | a **plain value** | the transformation is instant — here, discarding `writeFile`'s `Void` and substituting the path string |
+| `.compose(destPath -> service.attachFile(...))` | **another `Future`** | the next step is itself async |
+
+Using `.compose()` where `.map()` belongs forces you to write `Future.succeededFuture(...)` around a value that's already there; using `.map()` where `.compose()` belongs gives you a useless `Future<Future<Todo>>`.
+
+**The upload handler became one chain instead of nested callbacks.** Previously `attachFile` was called synchronously *inside* `.onSuccess(v -> ...)`. Now the "does this todo exist" lookup, the file copy, and the attachment write are three composed steps with a single `.onFailure()` at the end — if any link fails, the rest is skipped and one error handler runs. That's the payoff of composition over nesting, and it's why `ctx.fileUploads()` is read *outside* the chain: `ctx` state should be captured before any async hop, not read from inside a callback that may run later.
+
+**A second bug fixed:** `GET /:id/attachment` previously checked only `todo == null`, then called `ctx.response().sendFile(todo.attachment())`. For a todo that exists but has no attachment, that passed `null` to `sendFile` and threw. The added `|| todo.attachment() == null` returns a clean 404. Its missing-status was also 400, which is wrong — the request was well-formed, the resource just isn't there.
+
+**`fail(ctx, status, message)` helper** replaces four copies of `ctx.response().setStatusCode(...).end(new JsonObject().put("error", ...).encode())`. This is a deliberate stepping stone, not the destination — Phase 4's centralized error handling replaces it with a single `router.errorHandler(...)`, so handlers stop naming status codes at all.
+
+**Two known warts, both deferred to Phase 4 on purpose:**
+
+1. `POST /` still maps *all* failures to `400`. Today that's accurate, because the only thing that can fail is validation. Once Postgres is behind `createTodo`, a dropped connection would also report `400` — a client error for a server fault. Fixing it properly means distinguishing exception *types*, which is exactly Phase 4's job.
+2. `if (!deleted)` auto-unboxes a `Boolean`. Safe here because a succeeded `Future<Boolean>` from this repository always carries a real value, but a future implementation returning `Future.succeededFuture()` for that method would NPE.
+
+### `MainVerticle.java` — unchanged
+
+Worth noting explicitly: wiring doesn't change at all this step. `new InMemoryTodoRepository()` still satisfies `TodoRepository`, and the router/service still take the same constructor arguments. Phase 3.1 is entirely below the wiring line.
+
+### Task — the Phase 1.5 checklist must still pass, unchanged
+
+The point of this step is that **behavior is identical**. Any difference is a bug you just introduced.
+
+```bash
+# CRUD
+curl -i localhost:8888/todos
+curl -i -X POST localhost:8888/todos -H 'Content-Type: application/json' -d '{"title":"async test"}'
+curl -i localhost:8888/todos/<id>
+curl -i -X PUT localhost:8888/todos/<id> -H 'Content-Type: application/json' -d '{"done":true}'
+curl -i -X DELETE localhost:8888/todos/<id>
+
+# error handling
+curl -i -X POST localhost:8888/todos -H 'Content-Type: application/json' -d '{"title":"  "}'   # 400, {"error":"title is required"}
+curl -i localhost:8888/todos/nope                                                              # 404, empty body
+curl -i -X PUT localhost:8888/todos/nope -H 'Content-Type: application/json' -d '{"done":true}' # 404
+curl -i -X DELETE localhost:8888/todos/nope                                                    # 404
+```
+
+**New — the attachment-preservation regression fixed in step 2:**
+
+```bash
+echo "hello" > /tmp/test.txt
+ID=$(curl -s -X POST localhost:8888/todos -H 'Content-Type: application/json' -d '{"title":"keeps its file"}' | jq -r .id)
+
+curl -s -X POST localhost:8888/todos/$ID/attachment -F "file=@/tmp/test.txt" | jq .attachment   # "attachments/<id>-test.txt"
+curl -s -X PUT localhost:8888/todos/$ID -H 'Content-Type: application/json' -d '{"done":true}' | jq .attachment
+# BEFORE this step: null  ← the bug
+# AFTER  this step: "attachments/<id>-test.txt"
+
+curl -i localhost:8888/todos/$ID/attachment                       # 200, file contents
+```
+
+**New — 404 instead of a crash for a todo with no attachment:**
+
+```bash
+BARE=$(curl -s -X POST localhost:8888/todos -H 'Content-Type: application/json' -d '{"title":"no file"}' | jq -r .id)
+curl -i localhost:8888/todos/$BARE/attachment                     # 404, and no stack trace in the server log
+```
+
+**And the UI/WebSocket path from Phase 2.3 still works:** open two tabs, add/toggle/delete in one, confirm the other updates on its own. This proves the broadcasts still fire from inside the new `.onSuccess()` positions.
+
+Once all of that passes, Phase 3.2 brings in Vert.x Config so the port and the (soon-to-exist) database URL stop being hardcoded.
+
 This closes out Phase 2 (UI hosting, files, sockets) in full. Next is Phase 3 — swapping `InMemoryTodoRepository` for real Postgres persistence.
