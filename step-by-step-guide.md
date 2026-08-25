@@ -2485,4 +2485,547 @@ curl -i localhost:8888/todos/$BARE/attachment                     # 404, and no 
 
 Once all of that passes, Phase 3.2 brings in Vert.x Config so the port and the (soon-to-exist) database URL stop being hardcoded.
 
+## Phase 3.2 — Externalize configuration with Vert.x Config
+
+**Why now:** `MainVerticle` still hardcodes `.listen(8888)`. That's survivable for a port. It is *not* survivable for what Phase 3.3 is about to introduce — a database host, username, and **password**. Hardcoding those means committing a credential to git, and the moment that happens it's in the history forever, even after you delete the line. So the config layer has to exist *before* there is anything worth hiding in it.
+
+The other half of the motivation is that "the same jar runs in two places with different settings" is the actual definition of a deployable app. Right now your build produces a fat jar that can only ever talk to port 8888. Nothing about the code changes between your laptop and a server — only the values do.
+
+Node analogy: this is `dotenv` plus the `config` package, except Vert.x makes the *precedence* explicit and ordered instead of implicit.
+
+### 1. `pom.xml` — one dependency, no version
+
+```xml
+<dependency>
+  <groupId>io.vertx</groupId>
+  <artifactId>vertx-config</artifactId>
+</dependency>
+```
+
+Put it next to `vertx-web`. No `<version>` because `vertx-stack-depchain` in your `<dependencyManagement>` already pins every `io.vertx` artifact to `${vertx.version}` (5.1.5) — that's the whole job of a depchain/BOM, and it's why adding Vert.x modules is a two-line change rather than a version-hunting exercise.
+
+### 2. `conf/config.json` — committed defaults
+
+Create this at the **project root** (not under `src/`):
+
+```json
+{
+  "HTTP_PORT": 8888
+}
+```
+
+Root, not `src/main/resources`, on purpose: a resource gets baked *into* the jar at build time, which defeats the point. A file read from the working directory at startup can be swapped without rebuilding.
+
+### 3. `.gitignore` — reserve the slot for secrets now
+
+```gitignore
+conf/local.json
+```
+
+`conf/config.json` **is** committed (it holds only non-secret defaults). `conf/local.json` never is — that's where your Postgres password will live in Phase 3.3. Adding the ignore rule before the file exists is deliberate: the failure mode you're preventing is committing the secret once, before you remember to ignore it.
+
+### 4. `MainVerticle.java` — full replace
+
+```java
+package com.example.vertx_todo_app;
+
+import com.example.vertx_todo_app.repository.InMemoryTodoRepository;
+import com.example.vertx_todo_app.repository.TodoRepository;
+import com.example.vertx_todo_app.router.TodoRouter;
+import com.example.vertx_todo_app.service.TodoService;
+import io.vertx.config.ConfigRetriever;
+import io.vertx.config.ConfigRetrieverOptions;
+import io.vertx.config.ConfigStoreOptions;
+import io.vertx.core.Future;
+import io.vertx.core.VerticleBase;
+import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.Router;
+import io.vertx.ext.web.handler.BodyHandler;
+import io.vertx.ext.web.handler.StaticHandler;
+
+public class MainVerticle extends VerticleBase {
+
+  private static ConfigRetrieverOptions configStores() {
+    ConfigStoreOptions defaults =
+        new ConfigStoreOptions()
+            .setType("file")
+            .setFormat("json")
+            .setConfig(new JsonObject().put("path", "conf/config.json"))
+            .setOptional(true);
+
+    ConfigStoreOptions local =
+        new ConfigStoreOptions()
+            .setType("file")
+            .setFormat("json")
+            .setConfig(new JsonObject().put("path", "conf/local.json"))
+            .setOptional(true);
+
+    ConfigStoreOptions env = new ConfigStoreOptions().setType("env");
+
+    ConfigStoreOptions sys = new ConfigStoreOptions().setType("sys");
+
+    return new ConfigRetrieverOptions()
+        .addStore(defaults)
+        .addStore(local)
+        .addStore(env)
+        .addStore(sys);
+  }
+
+  @Override
+  public Future<?> start() {
+    return ConfigRetriever.create(vertx, configStores()).getConfig().compose(this::startHttpServer);
+  }
+
+  private Future<?> startHttpServer(JsonObject config) {
+    int port = config.getInteger("HTTP_PORT", 8888);
+
+    TodoRepository repository = new InMemoryTodoRepository();
+    TodoService service = new TodoService(repository);
+
+    Router mainRouter = Router.router(vertx);
+    mainRouter.route().handler(BodyHandler.create());
+    mainRouter.route("/todos*").subRouter(TodoRouter.create(vertx, service));
+    mainRouter.route("/*").handler(StaticHandler.create());
+
+    return vertx
+        .createHttpServer()
+        .requestHandler(mainRouter)
+        .listen(port)
+        .onSuccess(http -> System.out.println("HTTP server started on port " + http.actualPort()));
+  }
+}
+```
+
+### Store order is the whole feature
+
+```
+conf/config.json  →  conf/local.json  →  env vars  →  system properties
+     committed          gitignored        deployment      one-off run
+```
+
+**Later stores override earlier ones.** `addStore()` order *is* precedence order — there's no priority number, no "weight" field. Reordering those four lines changes which value wins, which is exactly the kind of bug that's invisible until production, so read that method top-to-bottom as "least specific → most specific."
+
+`.setOptional(true)` on both file stores matters: without it, a missing `conf/local.json` **fails the whole config load**, `start()` returns a failed `Future`, and the verticle never deploys. Since `local.json` is gitignored, it won't exist on a fresh clone — optional is the only correct setting for it.
+
+### Config loading is itself async — that's why it's a `.compose()`
+
+```java
+return ConfigRetriever.create(vertx, configStores()).getConfig().compose(this::startHttpServer);
+```
+
+`getConfig()` returns `Future<JsonObject>`, because reading `conf/config.json` is file I/O and file I/O on the event loop is the Phase 1.1 bug. So startup becomes a chain: *load config → then* build the router and bind the port.
+
+This is the first time `start()` has had a real reason to be a `Future`-returning method. `VerticleBase.start()` returning `Future<?>` means **Vert.x waits for that future before considering the verticle deployed** — if config loading fails, deployment fails loudly at boot instead of leaving a half-wired server accepting requests. Node analogy: `await loadConfig()` at the top of your startup function, before `app.listen()`.
+
+Note the ordering consequence: everything that depends on a config value has to live *inside* `startHttpServer(config)`, not in `start()`. That's why the repository/service/router wiring moved down. In Phase 3.3, the Postgres pool gets created there too, for the same reason.
+
+### Key naming: why `HTTP_PORT` and not `httpPort`
+
+The `env` store surfaces environment variables under their real names, and environment variables are `UPPER_SNAKE_CASE` by convention (and case-sensitive on Linux). Store layering only works when the **keys match exactly** across stores — `{"httpPort": 8888}` in JSON would sit in a completely different key from `HTTP_PORT=9000` in the environment, and the override would silently do nothing while both values coexist. So the env store's naming constraint wins and propagates back into the JSON file.
+
+Two gotchas with the `env` store specifically:
+
+- **It imports your entire environment.** `PATH`, `HOME`, `SHELL`, all of it lands in that `JsonObject`. Harmless, but don't be alarmed when you log the config. You can restrict it: `.setConfig(new JsonObject().put("keys", new JsonArray().add("HTTP_PORT")))`. Left off here so Phase 3.3's DB keys work without editing a whitelist.
+- **Type conversion is on by default.** The store parses `"9000"` into the number `9000`, which is why `config.getInteger("HTTP_PORT", 8888)` works on an env var at all. If you ever set `raw-data: true`, every value stays a `String` and `getInteger` throws `ClassCastException` — not a parse error, a *cast* error, which reads confusingly in a stack trace.
+
+### `config()` vs `ConfigRetriever` — two different things
+
+| | Where it comes from | Set by |
+|---|---|---|
+| `config()` (inherited from `VerticleBase`) | `DeploymentOptions.setConfig(...)` passed by whoever deployed this verticle | your own code, in-process |
+| `ConfigRetriever` | files, env, system properties, and later: HTTP, Consul, Kubernetes ConfigMaps | the outside world |
+
+`config()` is how a *parent* verticle configures a child it deploys — that becomes relevant in Phase 6 when `MainVerticle` deploys multiple worker verticles and hands each one its slice of config. `ConfigRetriever` is how the process learns about its environment. You'll eventually use both together: retrieve once at the top, pass slices down via `DeploymentOptions`.
+
+### Aside: hot reload exists, and won't help here
+
+`ConfigRetriever` can watch for changes:
+
+```java
+retriever.listen(change -> { /* change.getPrevious(), change.getNewConfiguration() */ });
+```
+
+Deliberately not used in this step, because a port can't be hot-reloaded — the server is already bound to a socket, so re-reading `HTTP_PORT` at runtime would change a number that nothing consults again. Hot reload earns its keep for values read *per request* (feature flags, rate limits, log levels), which is a Phase 4 concern.
+
+### Task — prove all four layers, in precedence order
+
+Behavior must be unchanged at the default, then each layer must beat the one before it.
+
+```bash
+# 1. Default from conf/config.json → 8888
+./mvnw clean compile exec:java
+curl -i localhost:8888/todos          # works exactly as before
+```
+
+```bash
+# 2. env var beats the JSON file → 9000
+HTTP_PORT=9000 ./mvnw exec:java
+curl -i localhost:9000/todos          # 200
+curl -i localhost:8888/todos          # connection refused
+```
+
+```bash
+# 3. system property beats the env var → 9001
+#    (exec:java runs in Maven's own JVM, so -D reaches the app directly)
+HTTP_PORT=9000 ./mvnw exec:java -DHTTP_PORT=9001
+curl -i localhost:9001/todos          # 200 — sys wins over env
+```
+
+```bash
+# 4. conf/local.json beats conf/config.json but loses to env
+echo '{"HTTP_PORT": 8899}' > conf/local.json
+./mvnw exec:java                      # 8899 — local.json wins over config.json
+HTTP_PORT=9000 ./mvnw exec:java       # 9000  — env still wins over local.json
+git status --short                    # conf/local.json must NOT appear
+```
+
+```bash
+# 5. optional stores really are optional
+rm conf/local.json conf/config.json
+./mvnw exec:java                      # still boots, falls back to the 8888 literal
+git checkout conf/config.json
+```
+
+Watch the startup log line in each case — it now prints `http.actualPort()` rather than the requested value, so it reports what the OS actually bound. That distinction matters if you ever pass `0`, which means "pick any free port" and is how Phase 4's integration tests will avoid colliding with your running dev server.
+
+Once green, Phase 3.3 brings up a real Postgres in Docker and defines the schema — with the DB password going into `conf/local.json`, which is now already ignored.
+
+## Phase 3.3 — Run Postgres in Docker and define the schema
+
+**Why now:** the config layer from 3.2 exists specifically so a database password never has to touch a committed file — `conf/local.json` is already gitignored and already wins over `conf/config.json`. That was the prerequisite. This step brings up an actual database and a table shaped like `Todo`, so Phase 3.4 has something real for `PostgresTodoRepository` to query instead of designing against nothing. Node analogy: this is the `docker run postgres` + `CREATE TABLE` you'd do before writing a single line of `pg`/`node-postgres` code — the schema comes first, the driver comes after.
+
+### 1. Start Postgres in Docker
+
+```bash
+docker run --name vertx-todo-db \
+  -e POSTGRES_DB=vertx_todo \
+  -e POSTGRES_USER=vertx_todo \
+  -e POSTGRES_PASSWORD=change_me_locally \
+  -p 5432:5432 \
+  -d postgres:16
+```
+
+- `-d postgres:16` — pins a major version deliberately; "just use `postgres:latest`" is how a schema that works today silently breaks on a future major-version pull.
+- `-p 5432:5432` exposes the container's Postgres port to your host, so both `psql` from your terminal and the JVM app (running outside Docker for now) can reach it at `localhost:5432`.
+- This is a throwaway dev container, not yet part of your app's deployment story — a `docker-compose.yml` that starts the app *and* Postgres together is Phase 6.5's job, once there's a Dockerfile for the app itself to sit alongside it.
+
+Confirm it's actually up before moving on:
+
+```bash
+docker ps --filter name=vertx-todo-db
+```
+
+### 2. Define the schema
+
+The table has to carry every field your `Todo` record already has, so nothing is lost when Phase 3.4 starts mapping rows to it:
+
+```sql
+-- schema.sql
+CREATE TABLE todos (
+  id         UUID PRIMARY KEY,
+  title      VARCHAR(255) NOT NULL,
+  done       BOOLEAN NOT NULL DEFAULT false,
+  attachment VARCHAR(512)
+);
+```
+
+- `id UUID PRIMARY KEY` — your repository already generates a `UUID.randomUUID().toString()` for every todo; declaring the column as `UUID` (not `VARCHAR`) lets Postgres validate and index it properly instead of treating it as an arbitrary string.
+- `attachment VARCHAR(512)` is nullable (no `NOT NULL`) — a todo with no file attached is the common case, matching `Todo.attachment()` being `null` today.
+- No `created_at` / `updated_at` columns yet — not modeled anywhere in `Todo` currently, so adding them now would be a column the app never reads. Skip until a real need shows up.
+
+Apply it to the running container:
+
+```bash
+docker cp schema.sql vertx-todo-db:/schema.sql
+docker exec -it vertx-todo-db psql -U vertx_todo -d vertx_todo -f /schema.sql
+```
+
+### 3. `conf/local.json` — local DB credentials (gitignored)
+
+Replace the contents of `conf/local.json` with:
+
+```json
+{
+  "DB_HOST": "localhost",
+  "DB_PORT": 5432,
+  "DB_NAME": "vertx_todo",
+  "DB_USER": "vertx_todo",
+  "DB_PASSWORD": "change_me_locally"
+}
+```
+
+This is the entire point of Phase 3.2: the password sits in a file that `.gitignore` already excludes (`conf/local.json`), and it will still lose to an env var if you ever set one at deploy time — same precedence chain, same file, new keys. `conf/config.json` (the committed one) stays as just `{"HTTP_PORT": 8888}` — never add DB keys there, since anything in that file is public the moment it's committed.
+
+### 4. `pom.xml` — the reactive Postgres client
+
+```xml
+<dependency>
+  <groupId>io.vertx</groupId>
+  <artifactId>vertx-pg-client</artifactId>
+</dependency>
+```
+
+Add it next to `vertx-config`. No `<version>` — same reason as every other Vert.x module in this project: `vertx-stack-depchain` already pins it. This is *not* JDBC — `vertx-pg-client` speaks the Postgres wire protocol directly over Vert.x's non-blocking networking, which is why Phase 3.1's async-interface refactor had to happen first: a driver that returns `Future<RowSet<Row>>` cannot satisfy a `TodoRepository` that still promised its answers synchronously.
+
+### Task — prove the database is reachable, independent of the app
+
+Deliberately verify Postgres on its own, with no Java involved yet — if `PostgresTodoRepository` fails to connect in 3.4, this rules the database itself in or out as the cause.
+
+```bash
+docker exec -it vertx-todo-db psql -U vertx_todo -d vertx_todo -c '\dt'
+# expect: one row, "todos"
+
+docker exec -it vertx-todo-db psql -U vertx_todo -d vertx_todo -c \
+  "INSERT INTO todos (id, title, done) VALUES (gen_random_uuid(), 'from psql', false);"
+
+docker exec -it vertx-todo-db psql -U vertx_todo -d vertx_todo -c 'SELECT * FROM todos;'
+# expect: the row you just inserted
+```
+
+If `gen_random_uuid()` errors ("function does not exist"), the `pgcrypto` extension isn't enabled — run `CREATE EXTENSION IF NOT EXISTS pgcrypto;` once, then retry the insert. This only matters for testing via raw SQL; the app itself will keep generating UUIDs in Java, not in the database.
+
+Once `\dt` shows the table and that row round-trips, Phase 3.4 implements `PostgresTodoRepository` against this exact schema and swaps it in for `InMemoryTodoRepository` in `MainVerticle`.
+
 This closes out Phase 2 (UI hosting, files, sockets) in full. Next is Phase 3 — swapping `InMemoryTodoRepository` for real Postgres persistence.
+
+**Post-3.3 correction:** `schema.sql` originally shipped with `title VARCHAR(25)` and `attachment VARCHAR(20)` — too narrow for real use. Both the live table and the file were widened to `VARCHAR(255)` / `VARCHAR(512)` (matching the sizes above) before starting 3.4, via `ALTER TABLE todos ALTER COLUMN title TYPE VARCHAR(255), ALTER COLUMN attachment TYPE VARCHAR(512);`.
+
+---
+
+## Phase 3.4 — Implement `PostgresTodoRepository`
+
+**Why now:** 3.3 proved Postgres is reachable and shaped correctly, entirely outside the app. This step is the payoff Phase 3.1 set up: `TodoRepository` is already `Future`-based, so a class that talks real SQL over the wire can implement it without touching `TodoService` or `TodoRouter` at all — only `MainVerticle` changes, and only by one line (which repository it constructs). Node analogy: this is the moment an in-memory array-backed store gets replaced by a real `pg.Pool` — the route handlers never notice, because they only ever called `service.listTodos()`, never the storage directly.
+
+### 1. `repository/PostgresTodoRepository.java` — new file
+
+```java
+package com.example.vertx_todo_app.repository;
+
+import com.example.vertx_todo_app.model.Todo;
+import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
+import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowSet;
+import io.vertx.sqlclient.Tuple;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+public class PostgresTodoRepository implements TodoRepository {
+  private final Pool pool;
+
+  public PostgresTodoRepository(Pool pool) {
+    this.pool = pool;
+  }
+
+  private static Todo toTodo(Row row) {
+    return new Todo(
+      row.getUUID("id").toString(),
+      row.getString("title"),
+      row.getBoolean("done"),
+      row.getString("attachment"));
+  }
+
+  private static Todo firstOrNull(RowSet<Row> rows) {
+    var it = rows.iterator();
+    return it.hasNext() ? toTodo(it.next()) : null;
+  }
+
+  @Override
+  public Future<List<Todo>> findAll() {
+    return pool
+      .query("SELECT id, title, done, attachment FROM todos")
+      .execute()
+      .map(
+        rows -> {
+          List<Todo> todos = new ArrayList<>();
+          rows.forEach(row -> todos.add(toTodo(row)));
+          return todos;
+        });
+  }
+
+  @Override
+  public Future<Todo> findById(String id) {
+    return pool
+      .preparedQuery("SELECT id, title, done, attachment FROM todos WHERE id = $1")
+      .execute(Tuple.of(UUID.fromString(id)))
+      .map(PostgresTodoRepository::firstOrNull);
+  }
+
+  @Override
+  public Future<Todo> save(Todo todo) {
+    UUID id = UUID.randomUUID();
+    return pool
+      .preparedQuery(
+        "INSERT INTO todos (id, title, done) VALUES ($1, $2, false) "
+          + "RETURNING id, title, done, attachment")
+      .execute(Tuple.of(id, todo.title()))
+      .map(rows -> toTodo(rows.iterator().next()));
+  }
+
+  @Override
+  public Future<Todo> update(String id, JsonObject updates) {
+    return findById(id)
+      .compose(
+        existing -> {
+          if (existing == null) return Future.succeededFuture();
+          String title = updates.getString("title", existing.title());
+          boolean done = updates.getBoolean("done", existing.done());
+          return pool
+            .preparedQuery(
+              "UPDATE todos SET title = $1, done = $2 WHERE id = $3 "
+                + "RETURNING id, title, done, attachment")
+            .execute(Tuple.of(title, done, UUID.fromString(id)))
+            .map(rows -> toTodo(rows.iterator().next()));
+        });
+  }
+
+  @Override
+  public Future<Boolean> deleteById(String id) {
+    return pool
+      .preparedQuery("DELETE FROM todos WHERE id = $1")
+      .execute(Tuple.of(UUID.fromString(id)))
+      .map(rows -> rows.rowCount() > 0);
+  }
+
+  @Override
+  public Future<Todo> attach(String id, String attachment) {
+    return pool
+      .preparedQuery(
+        "UPDATE todos SET attachment = $1 WHERE id = $2 "
+          + "RETURNING id, title, done, attachment")
+      .execute(Tuple.of(attachment, UUID.fromString(id)))
+      .map(PostgresTodoRepository::firstOrNull);
+  }
+}
+```
+
+- `findById`/`update`/`attach` all funnel through `firstOrNull`, which returns a **succeeded `Future<Todo>` carrying `null`** when the query matches zero rows — the exact convention 3.1 established. `TodoRouter` already checks `todo == null` and answers `404`; nothing there needs to know the data now comes from Postgres instead of a `HashMap`.
+- `update` still reads-then-writes (`findById` first) rather than a single `UPDATE ... WHERE id = $3 RETURNING ...` with no prior read, because it needs the *existing* title/done to apply a partial `JsonObject` patch — same merge logic `InMemoryTodoRepository.update` used, just sourced from a row instead of a map entry.
+- `Tuple.of(UUID.fromString(id), ...)` — passing a real `UUID`, not a `String`, matches the column's `UUID` type and lets the driver bind it correctly; passing a raw string would work for equality in some drivers but is the wrong type to rely on.
+- No `try/catch` around `UUID.fromString` — an invalid id here means malformed client input, which surfaces as a failed `Future` (`IllegalArgumentException`) and becomes a `500` today. Turning that into a clean `400` is exactly what Phase 4.1's request validation is for — not this step's job.
+
+### 2. `MainVerticle.java` — full replace
+
+```java
+package com.example.vertx_todo_app;
+
+import com.example.vertx_todo_app.repository.InMemoryTodoRepository.PostgresTodoRepository
+import com.example.vertx_todo_app.repository.TodoRepository;
+import com.example.vertx_todo_app.router.TodoRouter;
+import com.example.vertx_todo_app.service.TodoService;
+import io.vertx.config.ConfigRetriever;
+import io.vertx.config.ConfigRetrieverOptions;
+import io.vertx.config.ConfigStoreOptions;
+import io.vertx.core.Future;
+import io.vertx.core.VerticleBase;
+import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.Router;
+import io.vertx.ext.web.handler.BodyHandler;
+import io.vertx.ext.web.handler.StaticHandler;
+import io.vertx.pgclient.PgBuilder;
+import io.vertx.pgclient.PgConnectOptions;
+import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.PoolOptions;
+
+public class MainVerticle extends VerticleBase {
+
+  private static ConfigRetrieverOptions configStores() {
+    ConfigStoreOptions defaults =
+      new ConfigStoreOptions()
+        .setType("file")
+        .setFormat("json")
+        .setConfig(new JsonObject().put("path", "conf/config.json"))
+        .setOptional(true);
+
+    ConfigStoreOptions local =
+      new ConfigStoreOptions()
+        .setType("file")
+        .setFormat("json")
+        .setConfig(new JsonObject().put("path", "conf/local.json"))
+        .setOptional(true);
+
+    ConfigStoreOptions env = new ConfigStoreOptions().setType("env");
+
+    ConfigStoreOptions sys = new ConfigStoreOptions().setType("sys");
+
+    return new ConfigRetrieverOptions()
+      .addStore(defaults)
+      .addStore(local)
+      .addStore(env)
+      .addStore(sys);
+
+  }
+
+  private static Pool createPgPool(io.vertx.core.Vertx vertx, JsonObject config) {
+    PgConnectOptions connectOptions =
+      new PgConnectOptions()
+        .setHost(config.getString("DB_HOST"))
+        .setPort(config.getInteger("DB_PORT"))
+        .setDatabase(config.getString("DB_NAME"))
+        .setUser(config.getString("DB_USER"))
+        .setPassword(config.getString("DB_PASSWORD"));
+
+    PoolOptions poolOptions = new PoolOptions().setMaxSize(5);
+
+    return PgBuilder.pool()
+      .connectingTo(connectOptions)
+      .with(poolOptions)
+      .using(vertx)
+      .build();
+  }
+
+  @Override
+  public Future<?> start() {
+    return ConfigRetriever.create(vertx, configStores()).getConfig().compose(this::startHttpServer);
+  }
+
+  public Future<?> startHttpServer(JsonObject config) {
+    int PORT = config.getInteger("HTTP_PORT", 8888);
+
+    TodoRepository repository = new InMemoryTodoRepository.PostgresTodoRepository(createPgPool(vertx, config));
+    TodoService service = new TodoService(repository);
+
+    Router mainRouter = Router.router(vertx);
+    mainRouter.route().handler(BodyHandler.create());
+    mainRouter.route("/todos*").subRouter(TodoRouter.create(vertx, service));
+    mainRouter.route("/*").handler(StaticHandler.create());
+
+    return vertx
+      .createHttpServer()
+      .requestHandler(mainRouter)
+      .listen(PORT)
+      .onSuccess(http -> System.out.print("Http server started on PORT: " + http.actualPort()));
+  }
+}
+```
+
+- The only line that changed in `startHttpServer` is which `TodoRepository` gets constructed — `TodoService`, `TodoRouter`, and every route handler are untouched. That's the whole point of coding against the interface since Phase 0.2.
+- `createPgPool` reads `DB_HOST`/`DB_PORT`/`DB_NAME`/`DB_USER`/`DB_PASSWORD` from the same merged `config` that `ConfigRetriever` already assembled — the same object `HTTP_PORT` comes from. This is why 3.2 (config) had to happen before 3.4 (Postgres): the pool's connection details go through the same precedence chain (`conf/config.json` → `conf/local.json` → env → sys) instead of being hardcoded.
+- `PoolOptions().setMaxSize(5)` caps concurrent DB connections; unset, the pool still defaults sanely, but naming a number here makes the resource limit visible rather than implicit.
+- `InMemoryTodoRepository` is not deleted — leave it in `repository/` as a reference for how the async contract looks against a trivial backend. Nothing imports it anymore after this swap.
+
+### Task — prove the app itself is reading and writing Postgres
+
+```bash
+mvn compile exec:java
+
+curl -s -X POST localhost:8888/todos -H 'Content-Type: application/json' \
+  -d '{"title":"buy milk"}' | jq
+
+# grab the "id" from the response, then:
+curl -s localhost:8888/todos | jq
+```
+
+In a second terminal, confirm the row landed in the real database (not memory):
+
+```bash
+docker exec vertx-todo-db psql -U vertx_todo -d vertx_todo -c 'SELECT * FROM todos;'
+# expect: "buy milk" present
+```
+
+Then restart the app (`Ctrl+C`, `mvn compile exec:java` again) and `curl -s localhost:8888/todos | jq` once more — the todo must still be there. That's the actual test `InMemoryTodoRepository` could never pass: state survives a process restart. Finish with the full Phase 1.5 regression checklist (create / list / get / update / delete / 404 on a bad id) to confirm nothing broke.
+
+Once all of that's green, Phase 3.5 adds schema migrations so `CREATE TABLE todos (...)` stops being a manual step you run by hand against a fresh database.

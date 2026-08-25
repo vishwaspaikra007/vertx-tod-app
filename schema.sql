@@ -1,0 +1,6 @@
+CREATE TABLE todos (
+  id UUID PRIMARY KEY,
+  title VARCHAR(255) NOT NULL,
+  done BOOLEAN NOT NULL DEFAULT false,
+  attachment VARCHAR(512)
+);

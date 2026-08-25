@@ -7,6 +7,11 @@
       <option name="url" value="https://repo.maven.apache.org/maven2" />
     </remote-repository>
     <remote-repository>
+      <option name="id" value="projectlombok.org" />
+      <option name="name" value="projectlombok.org" />
+      <option name="url" value="http://projectlombok.org/mavenrepo" />
+    </remote-repository>
+    <remote-repository>
       <option name="id" value="central" />
       <option name="name" value="Central Repository" />
       <option name="url" value="https://artifactory-534893553062.d.codeartifact.ap-south-1.amazonaws.com/maven/ds-dstreet/" />
@@ -42,9 +47,19 @@
       <option name="url" value="https://artifactory-534893553062.d.codeartifact.ap-south-1.amazonaws.com/maven/ds-dstreet/" />
     </remote-repository>
     <remote-repository>
+      <option name="id" value="mvn-central" />
+      <option name="name" value="Central Repository" />
+      <option name="url" value="https://repo.maven.apache.org/maven2" />
+    </remote-repository>
+    <remote-repository>
       <option name="id" value="confluent" />
       <option name="name" value="confluent" />
       <option name="url" value="https://packages.confluent.io/maven/" />
+    </remote-repository>
+    <remote-repository>
+      <option name="id" value="jcenter" />
+      <option name="name" value="jcenter" />
+      <option name="url" value="https://jcenter.bintray.com/" />
     </remote-repository>
   </component>
 </project>

@@ -1,3 +1,6 @@
+### secrets ###
+conf/local.json
+
 ### Vert.x ###
 .vertx/
 
